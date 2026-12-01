@@ -392,6 +392,39 @@ body {
   border-color: color-mix(in srgb, var(--indigo) 45%, var(--border));
   background: color-mix(in srgb, var(--indigo) 10%, var(--bg));
   color: var(--indigo);
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.email-meta {
+  padding: 0.65rem 0.8rem;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.email-meta-line {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.email-body {
+  margin: 0;
+  padding: 0.75rem 0.85rem;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: inherit;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-block-size: 46dvb;
+  overflow: auto;
 }
 
 .project-card {

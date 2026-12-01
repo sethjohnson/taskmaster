@@ -6,6 +6,7 @@ import {
   syncGitHubRepos,
   type GhRunner,
 } from '../adapters/github.ts';
+import { fetchGmailPreview, type GmailReaderDeps } from '../adapters/gmail.ts';
 import { importChecklistMarkdown } from '../adapters/importer.ts';
 import {
   createTemplate,
@@ -45,6 +46,7 @@ export interface AppOptions {
   githubRepos?: string[];
   ghRunner?: GhRunner;
   gmailSearch?: GmailSearchFn;
+  gmailReader?: GmailReaderDeps;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -312,6 +314,19 @@ export function createApp(options: AppOptions): {
           alerts: options.alerts,
         });
         sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/gmail/preview') {
+        const preview = await fetchGmailPreview(
+          {
+            url: url.searchParams.get('url') ?? undefined,
+            query: url.searchParams.get('q') ?? undefined,
+            message_id: url.searchParams.get('message_id') ?? undefined,
+          },
+          options.gmailReader,
+        );
+        sendJson(res, 200, preview);
         return;
       }
 

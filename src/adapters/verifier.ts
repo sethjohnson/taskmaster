@@ -211,11 +211,11 @@ export async function defaultGmailSearch(query: string, maxResults: number): Pro
     throw new Error(`Gmail API module not found at ${apiPath}`);
   }
   const mod = (await import(pathToFileURL(apiPath).href)) as {
-    searchMessages: (opts: { query: string; maxResults: number }) => Promise<{
+    searchMessages: (opts: { query: string; max_results: number }) => Promise<{
       messages?: GmailMessageSummary[];
     }>;
   };
-  const res = await mod.searchMessages({ query, maxResults });
+  const res = await mod.searchMessages({ query, max_results: maxResults });
   return res.messages ?? [];
 }
 

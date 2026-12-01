@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { isTaskForToday, toLocalDateKey } from '../../src/shared/dates.ts';
-import { TERMINAL_STATUSES, type TaskView } from '../../src/shared/types.ts';
+import { TERMINAL_STATUSES, type TaskLink, type TaskView } from '../../src/shared/types.ts';
 import { CaptureModal } from './components/CaptureModal.tsx';
 import { CommandPalette, type PaletteAction } from './components/CommandPalette.tsx';
+import { EmailReaderModal } from './components/EmailReaderModal.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
 import { TaskModal } from './components/TaskModal.tsx';
 import { TaskRow } from './components/TaskRow.tsx';
@@ -41,6 +42,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [emailLink, setEmailLink] = useState<TaskLink | null>(null);
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
 
   const searchRef = useRef<HTMLInputElement>(null);
@@ -230,6 +232,7 @@ export function App() {
       key={task.id}
       task={task}
       onOpen={(t) => setSelectedTaskId(t.id)}
+      onOpenEmail={(link) => setEmailLink(link)}
       onComplete={(t) => void engine.completeTask(t.id, { status: 'done' })}
       onPlanToday={(t) =>
         void engine.updateTask(t.id, {
@@ -606,6 +609,7 @@ export function App() {
       <TaskModal
         task={selectedTask}
         onClose={() => setSelectedTaskId(null)}
+        onOpenEmail={(link) => setEmailLink(link)}
         onSave={(id, patch) => engine.updateTask(id, patch)}
         onComplete={(id, st) => engine.completeTask(id, { status: st })}
         onHandoff={(id, to, reason) => engine.handoffTask(id, { to, reason })}
@@ -640,6 +644,12 @@ export function App() {
         bearerToken={snap.bearerToken}
         onClose={() => setTemplatesOpen(false)}
         onInstantiated={() => engine.syncNow()}
+      />
+
+      <EmailReaderModal
+        link={emailLink}
+        bearerToken={snap.bearerToken}
+        onClose={() => setEmailLink(null)}
       />
     </div>
   );

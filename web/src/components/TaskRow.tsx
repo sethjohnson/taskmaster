@@ -1,10 +1,11 @@
 import { useRef, useState } from 'react';
 import { toLocalDateKey } from '../../../src/shared/dates.ts';
-import type { TaskView } from '../../../src/shared/types.ts';
+import type { TaskLink, TaskView } from '../../../src/shared/types.ts';
 
 interface TaskRowProps {
   task: TaskView;
   onOpen: (task: TaskView) => void;
+  onOpenEmail: (link: TaskLink) => void;
   onComplete: (task: TaskView) => void;
   onPlanToday: (task: TaskView) => void;
   onDeferTomorrow: (task: TaskView) => void;
@@ -14,6 +15,7 @@ interface TaskRowProps {
 export function TaskRow({
   task,
   onOpen,
+  onOpenEmail,
   onComplete,
   onPlanToday,
   onDeferTomorrow,
@@ -91,18 +93,36 @@ export function TaskRow({
 
           {task.links.length > 0 && (
             <div className="link-pills">
-              {task.links.map((link, idx) => (
-                <a
-                  key={`${link.url}-${idx}`}
-                  href={link.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className={`link-pill${link.kind === 'gmail' ? ' gmail' : ''}`}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {link.label}
-                </a>
-              ))}
+              {task.links.map((link, idx) => {
+                const isGmail = link.kind === 'gmail' || link.url.includes('mail.google.com');
+                if (isGmail) {
+                  return (
+                    <button
+                      key={`${link.url}-${idx}`}
+                      type="button"
+                      className="link-pill gmail"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenEmail(link);
+                      }}
+                    >
+                      {link.label}
+                    </button>
+                  );
+                }
+                return (
+                  <a
+                    key={`${link.url}-${idx}`}
+                    href={link.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="link-pill"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {link.label}
+                  </a>
+                );
+              })}
             </div>
           )}
 

@@ -3,6 +3,7 @@ import type {
   ChecklistItem,
   DaySlot,
   OwnerType,
+  TaskLink,
   TaskStatus,
   TaskView,
   UpdateTaskInput,
@@ -11,6 +12,7 @@ import type {
 interface TaskModalProps {
   task: TaskView | null;
   onClose: () => void;
+  onOpenEmail: (link: TaskLink) => void;
   onSave: (taskId: string, patch: UpdateTaskInput) => Promise<void>;
   onComplete: (taskId: string, status: 'done' | 'wont_do') => Promise<void>;
   onHandoff: (taskId: string, to: 'human' | 'agent', reason: string) => Promise<void>;
@@ -21,6 +23,7 @@ interface TaskModalProps {
 export function TaskModal({
   task,
   onClose,
+  onOpenEmail,
   onSave,
   onComplete,
   onHandoff,
@@ -220,18 +223,33 @@ export function TaskModal({
         </div>
 
         {task.links.length > 0 && (
-          <div className="badge-row">
-            {task.links.map((l, idx) => (
-              <a
-                key={`${l.url}-${idx}`}
-                href={l.url}
-                target="_blank"
-                rel="noreferrer"
-                className="badge area"
-              >
-                {l.label || l.url}
-              </a>
-            ))}
+          <div className="link-pills">
+            {task.links.map((l, idx) => {
+              const isGmail = l.kind === 'gmail' || l.url.includes('mail.google.com');
+              if (isGmail) {
+                return (
+                  <button
+                    key={`${l.url}-${idx}`}
+                    type="button"
+                    className="link-pill gmail"
+                    onClick={() => onOpenEmail(l)}
+                  >
+                    {l.label || l.url}
+                  </button>
+                );
+              }
+              return (
+                <a
+                  key={`${l.url}-${idx}`}
+                  href={l.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="link-pill"
+                >
+                  {l.label || l.url}
+                </a>
+              );
+            })}
           </div>
         )}
 
