@@ -9,6 +9,7 @@ import {
 } from '../../src/shared/types.ts';
 import { CaptureModal } from './components/CaptureModal.tsx';
 import { CommandPalette, type PaletteAction } from './components/CommandPalette.tsx';
+import { DiscordModal } from './components/DiscordModal.tsx';
 import { EmailReaderModal } from './components/EmailReaderModal.tsx';
 import { FiltersModal, type ScopeFilter } from './components/FiltersModal.tsx';
 import { MoreModal } from './components/MoreModal.tsx';
@@ -78,6 +79,7 @@ export function App() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [discordTaskId, setDiscordTaskId] = useState<string | null>(null);
   const [emailLink, setEmailLink] = useState<TaskLink | null>(null);
   const [skipTarget, setSkipTarget] = useState<TaskView | null>(null);
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
@@ -486,6 +488,7 @@ export function App() {
     filtersOpen ||
     moreOpen ||
     Boolean(selectedTaskId) ||
+    Boolean(discordTaskId) ||
     Boolean(emailLink) ||
     Boolean(skipTarget);
 
@@ -622,6 +625,11 @@ export function App() {
     { id: 'settings', label: 'Open Areas & iPhone Setup', run: () => setSettingsOpen(true) },
   ];
 
+  const discordTask = useMemo(
+    () => (discordTaskId ? snap.tasks.find((t) => t.id === discordTaskId) ?? null : null),
+    [discordTaskId, snap.tasks],
+  );
+
   const renderTaskRow = (task: TaskView) => {
     const isPendingRemote = Boolean(pendingRemoteClose[task.id]);
     const displayTask: TaskView = isPendingRemote ? { ...task, status: 'done' } : task;
@@ -636,6 +644,7 @@ export function App() {
         closingRemotePending={isPendingRemote}
         onOpen={(t) => setSelectedTaskId(t.id)}
         onOpenEmail={(link) => setEmailLink(link)}
+        onOpenDiscord={(t) => setDiscordTaskId(t.id)}
         onComplete={handleCompleteInPlace}
         onReopen={handleReopenTask}
         onPlanToday={handlePlanToday}
@@ -1266,6 +1275,7 @@ export function App() {
         areas={snap.areas}
         onClose={() => setSelectedTaskId(null)}
         onOpenEmail={(link) => setEmailLink(link)}
+        onOpenDiscord={(t) => setDiscordTaskId(t.id)}
         onSave={(id, patch) => engine.updateTask(id, patch)}
         onComplete={(id, st) => {
           const target = snap.tasks.find((t) => t.id === id);
@@ -1384,6 +1394,12 @@ export function App() {
           )
         }
         onClose={() => setSkipTarget(null)}
+      />
+
+      <DiscordModal
+        task={discordTask}
+        engine={engine}
+        onClose={() => setDiscordTaskId(null)}
       />
     </div>
   );

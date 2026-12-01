@@ -48,6 +48,7 @@ const { server } = createApp({
   sse,
   alerts,
   staticDir: STATIC_DIR,
+  debugLogFile: path.join(LOGS_DIR, 'client-debug.jsonl'),
   githubRepos: GITHUB_REPOS,
   auth: {
     allowedTailscaleUser: process.env.TASKMASTER_ALLOWED_TAILSCALE_USER,

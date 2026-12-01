@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@seth/pwa-kit": "github:sethjohnson/pwa-kit#v0.1.0",
     "react": "^19.2.4",
     "react-dom": "^19.2.4"
   },

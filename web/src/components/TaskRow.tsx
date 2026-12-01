@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { toLocalDateKey } from '../../../src/shared/dates.ts';
 import type { TaskLink, TaskView } from '../../../src/shared/types.ts';
+import { isDiscordLink } from './DiscordModal.tsx';
 
 interface TaskRowProps {
   task: TaskView;
@@ -11,6 +12,7 @@ interface TaskRowProps {
   closingRemotePending?: boolean;
   onOpen: (task: TaskView) => void;
   onOpenEmail: (link: TaskLink) => void;
+  onOpenDiscord: (task: TaskView) => void;
   onComplete: (task: TaskView) => void;
   onReopen: (task: TaskView) => void;
   onPlanToday: (task: TaskView) => void;
@@ -35,6 +37,7 @@ export function TaskRow({
   closingRemotePending = false,
   onOpen,
   onOpenEmail,
+  onOpenDiscord,
   onComplete,
   onReopen,
   onPlanToday,
@@ -105,9 +108,13 @@ export function TaskRow({
     }
   }
 
-  // Filter redundant GitHub self-link when it duplicates external_ref unless we want it clickable
-  const visibleLinks = showAllLinks ? task.links : task.links.slice(0, 2);
-  const hiddenLinkCount = Math.max(0, task.links.length - 2);
+  // Put Discord links first so an attached thread pill is always visible without expanding +N
+  const orderedLinks = [...task.links].sort(
+    (a, b) => Number(isDiscordLink(b)) - Number(isDiscordLink(a)),
+  );
+  const hasDiscordLink = orderedLinks.some(isDiscordLink);
+  const visibleLinks = showAllLinks ? orderedLinks : orderedLinks.slice(0, 2);
+  const hiddenLinkCount = Math.max(0, orderedLinks.length - 2);
 
   // Build plain-text dot-separated metadata segments
   const metaSegments: Array<{ text: string; tone?: 'danger' | 'warn' }> = [
@@ -248,13 +255,14 @@ export function TaskRow({
                     </button>
                   );
                 }
+                const isDiscord = isDiscordLink(link);
                 return (
                   <a
                     key={`${link.url}-${idx}`}
                     href={link.url}
                     target="_blank"
                     rel="noreferrer"
-                    className="link-pill"
+                    className={`link-pill${isDiscord ? ' discord' : ''}`}
                     onClick={(e) => e.stopPropagation()}
                   >
                     {link.label}
@@ -297,6 +305,27 @@ export function TaskRow({
             ))}
           </div>
         </div>
+
+        {!isClosed && (
+          <button
+            type="button"
+            className={`row-discord-btn${hasDiscordLink ? ' linked' : ''}`}
+            aria-label={
+              hasDiscordLink
+                ? `Manage Discord conversation for ${task.title}`
+                : `Start or link Discord conversation for ${task.title}`
+            }
+            title={hasDiscordLink ? 'Manage Discord thread' : 'Start or link Discord thread'}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenDiscord(task);
+            }}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H9.5L5 20v-4.2A2.5 2.5 0 0 1 4 13.5v-8A2.5 2.5 0 0 1 6.5 3z" />
+            </svg>
+          </button>
+        )}
 
         {!isClosed && (
           <div className="task-actions">

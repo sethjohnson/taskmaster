@@ -1,6 +1,22 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { createDebugLogHandler, createDebugLogSink } from '@seth/pwa-kit/debug-log-server';
+import { createFreshnessHandler, getBuildStampSync } from '@seth/pwa-kit/freshness';
+import {
+  InvalidJsonError,
+  mimeForPath,
+  PayloadTooLargeError,
+  readJsonBody as readPwaJsonBody,
+  readRequestBody,
+} from '@seth/pwa-kit/http';
+import {
+  linkDiscordSessionToTask,
+  listDiscordSessions,
+  startDiscordSessionForTask,
+  unlinkDiscordLinkFromTask,
+  type DiscordSessionDeps,
+} from '../adapters/discord_sessions.ts';
 import {
   processExtPushQueue,
   syncGitHubRepos,
@@ -42,22 +58,14 @@ export interface AppOptions {
   auth?: AuthConfig;
   sse?: SseHub;
   staticDir?: string;
+  debugLogFile?: string;
   alerts?: AlertRouter;
   githubRepos?: string[];
   ghRunner?: GhRunner;
   gmailSearch?: GmailSearchFn;
   gmailReader?: GmailReaderDeps;
+  discordDeps?: DiscordSessionDeps;
 }
-
-const MIME_TYPES: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.webmanifest': 'application/manifest+json; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-};
 
 function tryServeStatic(
   method: string,
@@ -83,8 +91,7 @@ function tryServeStatic(
     if (!fs.existsSync(target)) return false;
   }
 
-  const ext = path.extname(target).toLowerCase();
-  const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+  const contentType = mimeForPath(target);
   const cacheControl =
     rel === 'sw.js' || target.endsWith('index.html') || rel === 'manifest.webmanifest'
       ? 'no-cache'
@@ -112,26 +119,27 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 }
 
 async function readRawBody(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promise<string> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
-      throw new StoreError('Request body too large', 413, 'PAYLOAD_TOO_LARGE');
+  try {
+    return await readRequestBody(req, maxBytes);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      throw new StoreError(err.message, 413, 'PAYLOAD_TOO_LARGE');
     }
-    chunks.push(buf);
+    throw err;
   }
-  return Buffer.concat(chunks).toString('utf8');
 }
 
 async function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promise<T> {
-  const raw = (await readRawBody(req, maxBytes)).trim();
-  if (!raw) return {} as T;
   try {
-    return JSON.parse(raw) as T;
-  } catch {
-    throw new StoreError('Invalid JSON body', 400, 'INVALID_JSON');
+    return await readPwaJsonBody<T>(req, { maxBytes, allowEmpty: true });
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      throw new StoreError(err.message, 413, 'PAYLOAD_TOO_LARGE');
+    }
+    if (err instanceof InvalidJsonError) {
+      throw new StoreError(err.message, 400, 'INVALID_JSON');
+    }
+    throw err;
   }
 }
 
@@ -142,6 +150,11 @@ export function createApp(options: AppOptions): {
   const { store } = options;
   const authConfig = options.auth ?? {};
   const sse = options.sse ?? new SseHub();
+  const indexHtmlPath = options.staticDir ? path.join(options.staticDir, 'index.html') : '';
+  const handleFreshness = indexHtmlPath ? createFreshnessHandler({ indexHtmlPath }) : null;
+  const handleDebugLog = options.debugLogFile
+    ? createDebugLogHandler(createDebugLogSink({ logFile: options.debugLogFile }))
+    : null;
 
   const prevOnDeltas = store.onDeltas;
   store.onDeltas = (deltas) => {
@@ -158,10 +171,21 @@ export function createApp(options: AppOptions): {
       if (method === 'GET' && pathname === '/api/health') {
         sendJson(res, 200, {
           ok: true,
+          build: indexHtmlPath ? getBuildStampSync(indexHtmlPath) : 0,
           latest_seq: store.getLatestSeq(),
           sse_clients: sse.clientCount,
           ext_push: store.getExtPushStatus(),
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/freshness') {
+        if (handleFreshness) {
+          await handleFreshness(req, res);
+        } else {
+          res.setHeader('Cache-Control', 'no-store');
+          sendJson(res, 200, { build: 0 });
+        }
         return;
       }
 
@@ -203,7 +227,12 @@ export function createApp(options: AppOptions): {
       }
 
       if (method === 'GET' && pathname === '/api/events') {
-        sse.subscribe(req, res, store.getLatestSeq());
+        sse.subscribe(req, res, store.getLatestSeq(), indexHtmlPath ? getBuildStampSync(indexHtmlPath) : 0);
+        return;
+      }
+
+      if (pathname === '/api/debug-log' && handleDebugLog) {
+        await handleDebugLog(req, res);
         return;
       }
 
@@ -363,6 +392,19 @@ export function createApp(options: AppOptions): {
           options.gmailReader,
         );
         sendJson(res, 200, preview);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/discord/sessions') {
+        const result = await listDiscordSessions(
+          store,
+          {
+            taskRef: url.searchParams.get('task_ref') ?? undefined,
+            search: url.searchParams.get('q') ?? undefined,
+          },
+          options.discordDeps,
+        );
+        sendJson(res, 200, result);
         return;
       }
 
@@ -554,6 +596,49 @@ export function createApp(options: AppOptions): {
           const body = await readJsonBody<Record<string, unknown>>(req);
           const logPath = store.appendTaskLog(ref, { actor: auth.actor, ...body });
           sendJson(res, 201, { path: logPath });
+          return;
+        }
+        if (method === 'POST' && sub === 'discord/link') {
+          const body = await readJsonBody<{
+            session_id?: string;
+            thread_id?: string;
+            thread_url?: string;
+            label?: string;
+          }>(req);
+          const outcome = await linkDiscordSessionToTask(
+            store,
+            ref,
+            { ...body, actor: auth.actor },
+            options.discordDeps,
+          );
+          sendJson(res, 200, outcome);
+          return;
+        }
+        if (method === 'POST' && sub === 'discord/start') {
+          const body = await readJsonBody<{
+            title?: string;
+            workspace?: string;
+            profile?: string;
+            prompt?: string;
+            send_brief?: boolean;
+          }>(req);
+          const outcome = await startDiscordSessionForTask(
+            store,
+            ref,
+            { ...body, actor: auth.actor },
+            options.discordDeps,
+          );
+          sendJson(res, 201, outcome);
+          return;
+        }
+        if (method === 'POST' && sub === 'discord/unlink') {
+          const body = await readJsonBody<{ url: string }>(req);
+          if (!body.url?.trim()) {
+            sendJson(res, 400, { error: 'url is required', code: 'VALIDATION_ERROR' });
+            return;
+          }
+          const task = unlinkDiscordLinkFromTask(store, ref, body.url.trim(), auth.actor);
+          sendJson(res, 200, { task });
           return;
         }
       }

@@ -32,13 +32,14 @@ export class SseHub {
     this.clients.clear();
   }
 
-  subscribe(req: http.IncomingMessage, res: http.ServerResponse, latestSeq: number): void {
+  subscribe(req: http.IncomingMessage, res: http.ServerResponse, latestSeq: number, build?: number): void {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
     });
-    res.write(`event: hello\ndata: ${JSON.stringify({ latest_seq: latestSeq })}\n\n`);
+    const hello = build !== undefined ? { latest_seq: latestSeq, build } : { latest_seq: latestSeq };
+    res.write(`event: hello\ndata: ${JSON.stringify(hello)}\n\n`);
 
     const id = this.nextId++;
     this.clients.set(id, { id, res });

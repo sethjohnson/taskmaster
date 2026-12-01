@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { AreaRecord, CreateTaskInput, DaySlot, OwnerType } from '../../../src/shared/types.ts';
+import { useDraftState } from '../draft.ts';
 
 interface CaptureModalProps {
   open: boolean;
@@ -20,8 +21,8 @@ export function CaptureModal({
 }: CaptureModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [mode, setMode] = useState<'quick' | 'detailed'>('quick');
-  const [quickText, setQuickText] = useState('');
-  const [title, setTitle] = useState('');
+  const [quickText, setQuickText, clearQuickText] = useDraftState('capture:quickText', '');
+  const [title, setTitle, clearTitle] = useDraftState('capture:title', '');
   const [area, setArea] = useState(defaultArea ?? '');
   const [tagsText, setTagsText] = useState('');
   const [isList, setIsList] = useState(false);
@@ -32,7 +33,7 @@ export function CaptureModal({
   const [deadlineAt, setDeadlineAt] = useState('');
   const [rrule, setRrule] = useState('');
   const [checklistText, setChecklistText] = useState('');
-  const [url, setUrl] = useState('');
+  const [url, setUrl, clearUrl] = useDraftState('capture:url', '');
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -62,8 +63,8 @@ export function CaptureModal({
     if (mode === 'quick') {
       if (!quickText.trim()) return;
       await onQuickCapture(quickText.trim(), url.trim() || undefined);
-      setQuickText('');
-      setUrl('');
+      clearQuickText();
+      clearUrl();
       onClose();
       return;
     }
@@ -94,14 +95,14 @@ export function CaptureModal({
       checklist,
       links: url.trim() ? [{ label: 'Reference', url: url.trim(), kind: 'url' }] : [],
     });
-    setTitle('');
+    clearTitle();
     setTagsText('');
     setChecklistText('');
     setPlannedFor('');
     setDeferAt('');
     setDeadlineAt('');
     setRrule('');
-    setUrl('');
+    clearUrl();
     onClose();
   }
 

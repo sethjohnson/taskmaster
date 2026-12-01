@@ -9,12 +9,14 @@ import type {
   TaskView,
   UpdateTaskInput,
 } from '../../../src/shared/types.ts';
+import { isDiscordLink } from './DiscordModal.tsx';
 
 interface TaskModalProps {
   task: TaskView | null;
   areas: AreaRecord[];
   onClose: () => void;
   onOpenEmail: (link: TaskLink) => void;
+  onOpenDiscord: (task: TaskView) => void;
   onSave: (taskId: string, patch: UpdateTaskInput) => Promise<void>;
   onComplete: (taskId: string, status: 'done' | 'wont_do') => Promise<void>;
   onReopen: (taskId: string) => Promise<void>;
@@ -28,6 +30,7 @@ export function TaskModal({
   areas,
   onClose,
   onOpenEmail,
+  onOpenDiscord,
   onSave,
   onComplete,
   onReopen,
@@ -286,13 +289,14 @@ export function TaskModal({
                   </button>
                 );
               }
+              const isDiscord = isDiscordLink(l);
               return (
                 <a
                   key={`${l.url}-${idx}`}
                   href={l.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="link-pill"
+                  className={`link-pill${isDiscord ? ' discord' : ''}`}
                 >
                   {l.label || l.url}
                 </a>
@@ -300,6 +304,36 @@ export function TaskModal({
             })}
           </div>
         )}
+
+        <div className="discord-modal-bar">
+          {task.links.find(isDiscordLink) ? (
+            <>
+              <a
+                href={task.links.find(isDiscordLink)!.url}
+                target="_blank"
+                rel="noreferrer"
+                className="btn btn-discord btn-sm"
+              >
+                Open in Discord ↗
+              </a>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => onOpenDiscord(task)}
+              >
+                Switch / New Discord Thread…
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-discord btn-sm"
+              onClick={() => onOpenDiscord(task)}
+            >
+              Link or Start Discord Conversation…
+            </button>
+          )}
+        </div>
 
         <div>
           <div className="section-header">

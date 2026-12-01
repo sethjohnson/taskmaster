@@ -1,4 +1,5 @@
 import { isTaskAvailable, isTaskOverdue } from '../../../src/shared/dates.ts';
+import { reloadBanner } from '../reloadBanner.ts';
 import type {
   AreaKind,
   AreaRecord,
@@ -174,6 +175,14 @@ export class SyncEngine {
     }
 
     const es = new EventSource('/api/events');
+    es.addEventListener('hello', (ev) => {
+      try {
+        const hello = JSON.parse((ev as MessageEvent).data) as { build?: number | string };
+        if (hello.build) reloadBanner.notifyBuild(hello.build);
+      } catch {
+        // ignore malformed frames
+      }
+    });
     es.addEventListener('delta', (ev) => {
       try {
         const delta = JSON.parse((ev as MessageEvent).data) as SyncDelta;
@@ -676,6 +685,98 @@ export class SyncEngine {
     await this.syncNow();
     return res;
   }
+
+  async getDiscordSessions(taskRef?: string, query?: string): Promise<DiscordSessionsPayload> {
+    const qs = new URLSearchParams();
+    if (taskRef) qs.set('task_ref', taskRef);
+    if (query) qs.set('q', query);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.apiFetch<DiscordSessionsPayload>('GET', `/api/discord/sessions${suffix}`);
+  }
+
+  async linkDiscordSession(
+    taskId: string,
+    payload: { session_id?: string; thread_id?: string; thread_url?: string; label?: string },
+  ): Promise<{ task: TaskView; threadId: string | null; threadUrl: string }> {
+    const res = await this.apiFetch<{ task: TaskView; threadId: string | null; threadUrl: string }>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/discord/link`,
+      payload,
+    );
+    this.tasksMap.set(res.task.id, res.task);
+    await idbUpsertTask(res.task);
+    this.emit();
+    return res;
+  }
+
+  async startDiscordConversation(
+    taskId: string,
+    payload: {
+      title?: string;
+      workspace?: string;
+      profile?: string;
+      prompt?: string;
+      send_brief?: boolean;
+    },
+  ): Promise<{ task: TaskView; sessionId: string; threadId: string; threadUrl: string }> {
+    const res = await this.apiFetch<{
+      task: TaskView;
+      sessionId: string;
+      threadId: string;
+      threadUrl: string;
+    }>('POST', `/api/tasks/${encodeURIComponent(taskId)}/discord/start`, payload);
+    this.tasksMap.set(res.task.id, res.task);
+    await idbUpsertTask(res.task);
+    this.emit();
+    return res;
+  }
+
+  async unlinkDiscordLink(taskId: string, url: string): Promise<TaskView> {
+    const res = await this.apiFetch<{ task: TaskView }>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/discord/unlink`,
+      { url },
+    );
+    this.tasksMap.set(res.task.id, res.task);
+    await idbUpsertTask(res.task);
+    this.emit();
+    return res.task;
+  }
+}
+
+export interface DiscordSessionOption {
+  agentName: string;
+  agentLabel: string;
+  sessionId: string;
+  title: string;
+  cwd: string;
+  project: string;
+  updatedMs: number;
+  existingThreadId: string | null;
+  threadUrl: string | null;
+  matchScore: number;
+}
+
+export interface DiscordProfileOption {
+  id: string;
+  label: string;
+  shortLabel: string;
+  description: string;
+  agent: string;
+  pool: string;
+  when: string;
+  isDefault: boolean;
+}
+
+export interface DiscordSessionsPayload {
+  ok: true;
+  guildId: string | null;
+  sessions: DiscordSessionOption[];
+  profiles: DiscordProfileOption[];
+  defaultProfile: string;
+  workspaces: Array<{ path: string; label: string }>;
+  suggestedWorkspace: string;
+  suggestedProfile: string;
 }
 
 class AuthRequiredError extends Error {}

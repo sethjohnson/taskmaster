@@ -1,54 +1,26 @@
+import { installDialogClosedByPolyfill } from '@seth/pwa-kit/dialog';
+import { ErrorBoundary } from '@seth/pwa-kit/error-boundary';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.tsx';
+import { logEvent } from './debugLog.ts';
+import './reloadBanner.ts';
 import './styles.css';
 
-// Safari fallback for <dialog closedby="any"> per modern-web-guidance
-if (!('closedBy' in HTMLDialogElement.prototype)) {
-  const outside = (e: PointerEvent, dialog: HTMLDialogElement) => {
-    const r = dialog.getBoundingClientRect();
-    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-  };
-  let activeOutsideDialog: HTMLDialogElement | null = null;
-  document.addEventListener('pointerdown', (e) => {
-    const target = e.target;
-    if (target instanceof HTMLDialogElement && target.getAttribute('closedby') === 'any') {
-      activeOutsideDialog = outside(e, target) ? target : null;
-    } else {
-      activeOutsideDialog = null;
-    }
-  });
-  document.addEventListener('pointerup', (e) => {
-    if (activeOutsideDialog && outside(e, activeOutsideDialog)) {
-      activeOutsideDialog.close();
-    }
-    activeOutsideDialog = null;
-  });
-}
-
-if ('serviceWorker' in navigator && import.meta.env.PROD) {
-  window.addEventListener('load', () => {
-    let reloading = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (reloading) return;
-      reloading = true;
-      window.location.reload();
-    });
-    navigator.serviceWorker
-      .register('/sw.js')
-      .then((reg) => {
-        document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') {
-            void reg.update();
-          }
-        });
-      })
-      .catch(() => undefined);
-  });
-}
+installDialogClosedByPolyfill();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary
+      onError={(error, info) =>
+        logEvent('react-error', {
+          message: error.message,
+          stack: error.stack,
+          componentStack: info.componentStack,
+        })
+      }
+    >
+      <App />
+    </ErrorBoundary>
   </StrictMode>,
 );
