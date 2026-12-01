@@ -51,3 +51,33 @@ test('AlertRouter dispatches waiting_on_human, in_review, lease_expired, and ded
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('AlertRouter sends configured ntfyClickUrl (webapp://) in Click header', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-alert-click-'));
+  const db = openDatabase(path.join(dir, 'test.db'));
+  const store = new TaskStore(db, { logsDir: path.join(dir, 'logs') });
+  let capturedClick = '';
+  const server = (await import('node:http')).default.createServer((req, res) => {
+    capturedClick = String(req.headers.click ?? '');
+    res.writeHead(200);
+    res.end('ok');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  const alerts = new AlertRouter({
+    ntfyUrl: `http://127.0.0.1:${addr.port}/topic`,
+    ntfyClickUrl: 'webapp://taskmaster.example.ts.net:10000/',
+  });
+
+  try {
+    const t = store.createTask({ title: 'Click header test', area: 'admin', status: 'ready' });
+    await alerts.onWaitingOnHuman(t, 'Test tap');
+    assert.equal(capturedClick, 'webapp://taskmaster.example.ts.net:10000/');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

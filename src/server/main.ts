@@ -27,6 +27,7 @@ const alerts = new AlertRouter({
   discordThread: process.env.TASKMASTER_DISCORD_THREAD ?? 'Taskmaster Alerts',
   ntfyUrl: process.env.TASKMASTER_NTFY_URL,
   ntfyToken: process.env.TASKMASTER_NTFY_TOKEN,
+  ntfyClickUrl: process.env.TASKMASTER_NTFY_CLICK_URL,
   taskmasterPublicUrl: process.env.TASKMASTER_PUBLIC_URL,
 });
 

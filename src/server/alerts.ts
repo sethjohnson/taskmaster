@@ -22,6 +22,7 @@ export interface AlertConfig {
   discordThread?: string;
   ntfyUrl?: string;
   ntfyToken?: string;
+  ntfyClickUrl?: string;
   taskmasterPublicUrl?: string;
   sendDiscord?: (thread: string, message: string, ping: boolean) => Promise<void>;
   sendNtfy?: (payload: AlertPayload) => Promise<void>;
@@ -43,8 +44,11 @@ export class AlertRouter {
     this.delivered.push(payload);
     const tasks: Array<Promise<void>> = [];
 
-    const clickUrl = this.config.taskmasterPublicUrl
-      ? `${this.config.taskmasterPublicUrl.replace(/\/$/, '')}/`
+    const rawClick = this.config.ntfyClickUrl ?? this.config.taskmasterPublicUrl;
+    const clickUrl = rawClick
+      ? rawClick.endsWith('/')
+        ? rawClick
+        : `${rawClick}/`
       : undefined;
 
     if (this.config.sendDiscord) {
