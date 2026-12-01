@@ -1,0 +1,583 @@
+import { isTaskAvailable, isTaskOverdue } from '../../../src/shared/dates.ts';
+import type {
+  ChecklistItem,
+  CompleteTaskInput,
+  CreateTaskInput,
+  HandoffInput,
+  SyncDelta,
+  SyncResponse,
+  TaskView,
+  UpdateTaskInput,
+} from '../../../src/shared/types.ts';
+import {
+  idbDeleteTask,
+  idbEnqueueOutbox,
+  idbGetAllTasks,
+  idbGetMeta,
+  idbGetOutbox,
+  idbRemoveOutbox,
+  idbReplaceTasks,
+  idbSetMeta,
+  idbUpsertTask,
+  type OutboxMutation,
+} from './idb.ts';
+
+export type SyncStatus = 'idle' | 'syncing' | 'offline' | 'auth_required' | 'error';
+
+export interface EngineSnapshot {
+  tasks: TaskView[];
+  outboxCount: number;
+  lastSeq: number;
+  status: SyncStatus;
+  errorMessage: string | null;
+  bearerToken: string;
+}
+
+function makeClientId(prefix = 'mut'): string {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export class SyncEngine {
+  private tasksMap = new Map<string, TaskView>();
+  private outboxCount = 0;
+  private lastSeq = 0;
+  private status: SyncStatus = navigator.onLine ? 'idle' : 'offline';
+  private errorMessage: string | null = null;
+  private bearerToken = '';
+  private eventSource: EventSource | null = null;
+  private pollTimer: number | null = null;
+  private flushInFlight: Promise<void> | null = null;
+  private listeners = new Set<(snap: EngineSnapshot) => void>();
+
+  subscribe(fn: (snap: EngineSnapshot) => void): () => void {
+    this.listeners.add(fn);
+    fn(this.getSnapshot());
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  getSnapshot(): EngineSnapshot {
+    return {
+      tasks: Array.from(this.tasksMap.values()).sort((a, b) => b.priority - a.priority || a.num - b.num),
+      outboxCount: this.outboxCount,
+      lastSeq: this.lastSeq,
+      status: this.status,
+      errorMessage: this.errorMessage,
+      bearerToken: this.bearerToken,
+    };
+  }
+
+  private emit(): void {
+    const snap = this.getSnapshot();
+    for (const fn of this.listeners) fn(snap);
+  }
+
+  async init(): Promise<void> {
+    const [cachedTasks, outbox, savedSeq, savedToken] = await Promise.all([
+      idbGetAllTasks(),
+      idbGetOutbox(),
+      idbGetMeta<number>('last_seq'),
+      idbGetMeta<string>('bearer_token'),
+    ]);
+
+    for (const t of cachedTasks) {
+      this.tasksMap.set(t.id, t);
+    }
+    this.outboxCount = outbox.length;
+    this.lastSeq = savedSeq ?? 0;
+    this.bearerToken = savedToken ?? '';
+    this.emit();
+
+    window.addEventListener('online', () => {
+      this.status = 'idle';
+      void this.syncNow();
+    });
+    window.addEventListener('offline', () => {
+      this.status = 'offline';
+      this.emit();
+    });
+
+    await this.syncNow();
+    this.connectRealtime();
+  }
+
+  async setBearerToken(token: string): Promise<void> {
+    this.bearerToken = token.trim();
+    await idbSetMeta('bearer_token', this.bearerToken);
+    this.status = navigator.onLine ? 'idle' : 'offline';
+    this.errorMessage = null;
+    this.emit();
+    await this.syncNow();
+    this.connectRealtime();
+  }
+
+  private async apiFetch<T>(method: string, route: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (this.bearerToken) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    }
+    const res = await fetch(route, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    if (res.status === 401) {
+      throw new AuthRequiredError();
+    }
+    const text = await res.text();
+    const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    if (!res.ok) {
+      throw new ApiRequestError(String(data.error ?? `HTTP ${res.status}`), res.status);
+    }
+    return data as T;
+  }
+
+  private connectRealtime(): void {
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+
+    if (this.bearerToken) {
+      // EventSource cannot attach custom Authorization headers; poll deltas cleanly.
+      this.pollTimer = window.setInterval(() => {
+        if (navigator.onLine && this.status !== 'auth_required') {
+          void this.pullDeltas();
+        }
+      }, 5000);
+      return;
+    }
+
+    const es = new EventSource('/api/events');
+    es.addEventListener('delta', (ev) => {
+      try {
+        const delta = JSON.parse((ev as MessageEvent).data) as SyncDelta;
+        void this.applyDeltas([delta], delta.seq);
+      } catch {
+        // ignore malformed frames
+      }
+    });
+    es.onerror = () => {
+      if (!navigator.onLine) {
+        this.status = 'offline';
+        this.emit();
+      }
+    };
+    this.eventSource = es;
+  }
+
+  async syncNow(): Promise<void> {
+    if (!navigator.onLine) {
+      this.status = 'offline';
+      this.emit();
+      return;
+    }
+    if (this.flushInFlight) return this.flushInFlight;
+
+    this.flushInFlight = (async () => {
+      this.status = 'syncing';
+      this.errorMessage = null;
+      this.emit();
+
+      try {
+        await this.flushOutbox();
+        if (this.lastSeq === 0 || this.tasksMap.size === 0) {
+          await this.fullRefresh();
+        } else {
+          await this.pullDeltas();
+        }
+        this.status = 'idle';
+      } catch (err) {
+        if (err instanceof AuthRequiredError) {
+          this.status = 'auth_required';
+          this.errorMessage = 'Enter a Bearer token or open via Tailscale Serve.';
+        } else if (err instanceof TypeError || !navigator.onLine) {
+          this.status = 'offline';
+        } else {
+          this.status = 'error';
+          this.errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        this.flushInFlight = null;
+        this.emit();
+      }
+    })();
+
+    return this.flushInFlight;
+  }
+
+  private async fullRefresh(): Promise<void> {
+    const res = await this.apiFetch<{ tasks: TaskView[]; latest_seq: number }>('GET', '/api/tasks?view=all');
+    this.tasksMap.clear();
+    for (const t of res.tasks) {
+      this.tasksMap.set(t.id, t);
+    }
+    this.lastSeq = res.latest_seq;
+    await Promise.all([idbReplaceTasks(res.tasks), idbSetMeta('last_seq', this.lastSeq)]);
+  }
+
+  private async pullDeltas(): Promise<void> {
+    const res = await this.apiFetch<SyncResponse>('GET', `/api/sync?since_seq=${this.lastSeq}`);
+    if (res.deltas.length > 0) {
+      await this.applyDeltas(res.deltas, res.latest_seq);
+    } else if (res.latest_seq > this.lastSeq) {
+      this.lastSeq = res.latest_seq;
+      await idbSetMeta('last_seq', this.lastSeq);
+    }
+  }
+
+  private async applyDeltas(deltas: SyncDelta[], latestSeq: number): Promise<void> {
+    for (const d of deltas) {
+      if (d.entity_type === 'task') {
+        if (d.op === 'delete') {
+          this.tasksMap.delete(d.entity_id);
+          await idbDeleteTask(d.entity_id);
+        } else {
+          const task = d.payload as unknown as TaskView;
+          this.tasksMap.set(task.id, task);
+          await idbUpsertTask(task);
+        }
+      }
+      if (d.seq > this.lastSeq) {
+        this.lastSeq = d.seq;
+      }
+    }
+    if (latestSeq > this.lastSeq) {
+      this.lastSeq = latestSeq;
+    }
+    await idbSetMeta('last_seq', this.lastSeq);
+    this.emit();
+  }
+
+  private async flushOutbox(): Promise<void> {
+    const items = await idbGetOutbox();
+    this.outboxCount = items.length;
+    for (const item of items) {
+      try {
+        const res = await this.apiFetch<{ task?: TaskView; next_occurrence?: TaskView | null }>(
+          item.method,
+          item.route,
+          item.body,
+        );
+        if (res.task) {
+          this.tasksMap.set(res.task.id, res.task);
+          await idbUpsertTask(res.task);
+        }
+        if (res.next_occurrence) {
+          this.tasksMap.set(res.next_occurrence.id, res.next_occurrence);
+          await idbUpsertTask(res.next_occurrence);
+        }
+        await idbRemoveOutbox(item.client_mutation_id);
+        this.outboxCount = Math.max(0, this.outboxCount - 1);
+      } catch (err) {
+        if (err instanceof ApiRequestError && err.status >= 400 && err.status < 500 && err.status !== 401) {
+          // Drop permanently invalid client mutation (e.g. lease conflict 409) and surface message
+          await idbRemoveOutbox(item.client_mutation_id);
+          this.outboxCount = Math.max(0, this.outboxCount - 1);
+          this.errorMessage = err.message;
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
+  private async queueMutation(mutation: OutboxMutation): Promise<void> {
+    await idbEnqueueOutbox(mutation);
+    this.outboxCount += 1;
+    this.emit();
+    if (navigator.onLine) {
+      await this.syncNow();
+    } else {
+      this.status = 'offline';
+      this.emit();
+    }
+  }
+
+  async createTask(input: CreateTaskInput): Promise<TaskView> {
+    const nowIso = new Date().toISOString();
+    const clientMutationId = makeClientId('mut');
+    const localId = input.id ?? makeClientId('tm');
+    const maxNum = Array.from(this.tasksMap.values()).reduce((m, t) => Math.max(m, t.num), 0);
+    const optimistic: TaskView = {
+      id: localId,
+      num: maxNum + 1,
+      source_kind: input.source_kind ?? 'local',
+      external_ref: input.external_ref ?? null,
+      parent_id: input.parent_id ?? null,
+      title: input.title,
+      notes: input.notes ?? '',
+      area: input.area ?? 'inbox',
+      tags: input.tags ?? [],
+      status: input.status ?? (input.defer_at && !isTaskAvailable(input.defer_at, nowIso) ? 'deferred' : 'triage'),
+      owner_type: input.owner_type ?? 'human',
+      assignee: input.assignee ?? null,
+      size: input.size ?? null,
+      priority: input.priority ?? 0,
+      defer_at: input.defer_at ?? null,
+      planned_for: input.planned_for ?? null,
+      day_slot: input.day_slot ?? null,
+      deadline_at: input.deadline_at ?? null,
+      rrule: input.rrule ?? null,
+      recurrence_mode: input.recurrence_mode ?? null,
+      done_when: input.done_when ?? null,
+      links: input.links ?? [],
+      rev: 1,
+      created_at: nowIso,
+      updated_at: nowIso,
+      closed_at: null,
+      checklist: (input.checklist ?? []).map((label, idx) => ({
+        id: makeClientId('chk'),
+        task_id: localId,
+        label,
+        checked: false,
+        position: idx,
+        created_at: nowIso,
+        updated_at: nowIso,
+      })),
+      blocked_by: input.blocked_by ?? [],
+      blocking: [],
+      lease: null,
+      is_overdue: isTaskOverdue({ deadline_at: input.deadline_at ?? null, status: input.status ?? 'triage' }, nowIso),
+      is_available: isTaskAvailable(input.defer_at ?? null, nowIso),
+    };
+
+    this.tasksMap.set(localId, optimistic);
+    await idbUpsertTask(optimistic);
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'POST',
+      route: '/api/tasks',
+      body: { ...input, id: localId, client_mutation_id: clientMutationId },
+      created_at: nowIso,
+    });
+    return this.tasksMap.get(localId) ?? optimistic;
+  }
+
+  async captureQuick(text: string, url?: string): Promise<void> {
+    const clientMutationId = makeClientId('mut');
+    const nowIso = new Date().toISOString();
+    // Lightweight optimistic placeholder that reconciles immediately on sync
+    const tempId = makeClientId('tm');
+    const maxNum = Array.from(this.tasksMap.values()).reduce((m, t) => Math.max(m, t.num), 0);
+    const optimistic: TaskView = {
+      id: tempId,
+      num: maxNum + 1,
+      source_kind: 'local',
+      external_ref: null,
+      parent_id: null,
+      title: text.trim(),
+      notes: '',
+      area: 'inbox',
+      tags: [],
+      status: 'triage',
+      owner_type: 'human',
+      assignee: null,
+      size: null,
+      priority: 0,
+      defer_at: null,
+      planned_for: null,
+      day_slot: null,
+      deadline_at: null,
+      rrule: null,
+      recurrence_mode: null,
+      done_when: null,
+      links: url ? [{ label: 'Source', url, kind: 'url' }] : [],
+      rev: 1,
+      created_at: nowIso,
+      updated_at: nowIso,
+      closed_at: null,
+      checklist: [],
+      blocked_by: [],
+      blocking: [],
+      lease: null,
+      is_overdue: false,
+      is_available: true,
+    };
+    this.tasksMap.set(tempId, optimistic);
+    await idbUpsertTask(optimistic);
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'POST',
+      route: '/api/capture',
+      body: { text, url, client_mutation_id: clientMutationId },
+      created_at: nowIso,
+    });
+    // Remove temporary optimistic row if server assigned a new ID during sync
+    if (this.status === 'idle') {
+      const stillTemp = this.tasksMap.get(tempId);
+      if (stillTemp && stillTemp.created_at === nowIso) {
+        this.tasksMap.delete(tempId);
+        await idbDeleteTask(tempId);
+        this.emit();
+      }
+    }
+  }
+
+  async updateTask(taskId: string, patch: UpdateTaskInput): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const clientMutationId = makeClientId('mut');
+    const existing = this.tasksMap.get(taskId);
+    if (existing) {
+      const updated: TaskView = {
+        ...existing,
+        ...patch,
+        updated_at: nowIso,
+        rev: existing.rev + 1,
+        is_available: isTaskAvailable(patch.defer_at !== undefined ? patch.defer_at : existing.defer_at, nowIso),
+        is_overdue: isTaskOverdue(
+          {
+            deadline_at: patch.deadline_at !== undefined ? patch.deadline_at : existing.deadline_at,
+            status: patch.status ?? existing.status,
+          },
+          nowIso,
+        ),
+      };
+      this.tasksMap.set(taskId, updated);
+      await idbUpsertTask(updated);
+    }
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'PATCH',
+      route: `/api/tasks/${encodeURIComponent(taskId)}`,
+      body: { ...patch, client_mutation_id: clientMutationId },
+      created_at: nowIso,
+    });
+  }
+
+  async completeTask(taskId: string, input: CompleteTaskInput = {}): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const clientMutationId = makeClientId('mut');
+    const existing = this.tasksMap.get(taskId);
+    if (existing) {
+      const updated: TaskView = {
+        ...existing,
+        status: input.status ?? 'done',
+        closed_at: nowIso,
+        updated_at: nowIso,
+        is_overdue: false,
+      };
+      this.tasksMap.set(taskId, updated);
+      await idbUpsertTask(updated);
+    }
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'POST',
+      route: `/api/tasks/${encodeURIComponent(taskId)}/complete`,
+      body: { ...input, client_mutation_id: clientMutationId },
+      created_at: nowIso,
+    });
+  }
+
+  async handoffTask(taskId: string, input: HandoffInput): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const clientMutationId = makeClientId('mut');
+    const existing = this.tasksMap.get(taskId);
+    if (existing) {
+      const updated: TaskView = {
+        ...existing,
+        status: input.to === 'human' ? 'waiting_on_human' : 'waiting_on_agent',
+        assignee: input.assignee ?? (input.to === 'human' ? 'human' : existing.assignee),
+        lease: null,
+        updated_at: nowIso,
+      };
+      this.tasksMap.set(taskId, updated);
+      await idbUpsertTask(updated);
+    }
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'POST',
+      route: `/api/tasks/${encodeURIComponent(taskId)}/handoff`,
+      body: { ...input, client_mutation_id: clientMutationId },
+      created_at: nowIso,
+    });
+  }
+
+  async toggleChecklistItem(taskId: string, item: ChecklistItem): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const clientMutationId = makeClientId('mut');
+    const existing = this.tasksMap.get(taskId);
+    const nextChecked = !item.checked;
+    if (existing) {
+      const updated: TaskView = {
+        ...existing,
+        checklist: existing.checklist.map((c) => (c.id === item.id ? { ...c, checked: nextChecked } : c)),
+        updated_at: nowIso,
+      };
+      this.tasksMap.set(taskId, updated);
+      await idbUpsertTask(updated);
+    }
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'PATCH',
+      route: `/api/checklists/${encodeURIComponent(item.id)}`,
+      body: { checked: nextChecked, client_mutation_id: clientMutationId },
+      created_at: nowIso,
+    });
+  }
+
+  async addChecklistItem(taskId: string, label: string): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const clientMutationId = makeClientId('mut');
+    const existing = this.tasksMap.get(taskId);
+    if (existing) {
+      const tempItem: ChecklistItem = {
+        id: makeClientId('chk'),
+        task_id: taskId,
+        label: label.trim(),
+        checked: false,
+        position: existing.checklist.length,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      const updated: TaskView = {
+        ...existing,
+        checklist: [...existing.checklist, tempItem],
+        updated_at: nowIso,
+      };
+      this.tasksMap.set(taskId, updated);
+      await idbUpsertTask(updated);
+    }
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'POST',
+      route: `/api/tasks/${encodeURIComponent(taskId)}/checklists`,
+      body: { label: label.trim(), client_mutation_id: clientMutationId },
+      created_at: nowIso,
+    });
+  }
+
+  async createShortcutToken(label: string): Promise<{ id: string; token: string }> {
+    return this.apiFetch<{ id: string; token: string }>('POST', '/api/tokens', {
+      label,
+      actor: 'human',
+      scopes: ['read', 'write'],
+    });
+  }
+}
+
+class AuthRequiredError extends Error {}
+class ApiRequestError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}

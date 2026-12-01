@@ -1,0 +1,341 @@
+import { useEffect, useRef, useState } from 'react';
+import type {
+  ChecklistItem,
+  DaySlot,
+  OwnerType,
+  TaskStatus,
+  TaskView,
+  UpdateTaskInput,
+} from '../../../src/shared/types.ts';
+
+interface TaskModalProps {
+  task: TaskView | null;
+  onClose: () => void;
+  onSave: (taskId: string, patch: UpdateTaskInput) => Promise<void>;
+  onComplete: (taskId: string, status: 'done' | 'wont_do') => Promise<void>;
+  onHandoff: (taskId: string, to: 'human' | 'agent', reason: string) => Promise<void>;
+  onToggleChecklist: (taskId: string, item: ChecklistItem) => Promise<void>;
+  onAddChecklist: (taskId: string, label: string) => Promise<void>;
+}
+
+export function TaskModal({
+  task,
+  onClose,
+  onSave,
+  onComplete,
+  onHandoff,
+  onToggleChecklist,
+  onAddChecklist,
+}: TaskModalProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [title, setTitle] = useState('');
+  const [notes, setNotes] = useState('');
+  const [area, setArea] = useState('');
+  const [status, setStatus] = useState<TaskStatus>('ready');
+  const [ownerType, setOwnerType] = useState<OwnerType>('human');
+  const [deferAt, setDeferAt] = useState('');
+  const [plannedFor, setPlannedFor] = useState('');
+  const [daySlot, setDaySlot] = useState<DaySlot>('day');
+  const [deadlineAt, setDeadlineAt] = useState('');
+  const [rrule, setRrule] = useState('');
+  const [doneWhen, setDoneWhen] = useState('');
+  const [newStep, setNewStep] = useState('');
+  const [handoffReason, setHandoffReason] = useState('');
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    if (task) {
+      setTitle(task.title);
+      setNotes(task.notes);
+      setArea(task.area);
+      setStatus(task.status);
+      setOwnerType(task.owner_type);
+      setDeferAt(task.defer_at ? task.defer_at.slice(0, 10) : '');
+      setPlannedFor(task.planned_for ? task.planned_for.slice(0, 10) : '');
+      setDaySlot(task.day_slot ?? 'day');
+      setDeadlineAt(task.deadline_at ? task.deadline_at.slice(0, 10) : '');
+      setRrule(task.rrule ?? '');
+      setDoneWhen(task.done_when ?? '');
+      setHandoffReason('');
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [task]);
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    const handleClose = () => {
+      dlg.returnValue = '';
+      onClose();
+    };
+    dlg.addEventListener('close', handleClose);
+    return () => dlg.removeEventListener('close', handleClose);
+  }, [onClose]);
+
+  if (!task) {
+    return <dialog ref={dialogRef} closedby="any" aria-label="Task details" />;
+  }
+
+  async function handleSave(e: React.FormEvent) {
+    e.preventDefault();
+    if (!task) return;
+    await onSave(task.id, {
+      title: title.trim() || task.title,
+      notes,
+      area: area.trim() || 'inbox',
+      status,
+      owner_type: ownerType,
+      defer_at: deferAt || null,
+      planned_for: plannedFor || null,
+      day_slot: plannedFor ? daySlot : null,
+      deadline_at: deadlineAt || null,
+      rrule: rrule.trim() || null,
+      done_when: doneWhen.trim() || null,
+    });
+    onClose();
+  }
+
+  async function handleAddStep() {
+    if (!task || !newStep.trim()) return;
+    await onAddChecklist(task.id, newStep.trim());
+    setNewStep('');
+  }
+
+  return (
+    <dialog ref={dialogRef} closedby="any" aria-labelledby="detail-title">
+      <form className="dialog-inner" onSubmit={handleSave}>
+        <div className="dialog-header">
+          <h1 id="detail-title" className="dialog-title">
+            Task #{task.num}
+          </h1>
+          <button type="button" className="btn btn-sm" onClick={onClose}>
+            Close
+          </button>
+        </div>
+
+        <div className="field">
+          <label htmlFor="det-title">Title</label>
+          <input id="det-title" value={title} onChange={(e) => setTitle(e.target.value)} />
+        </div>
+
+        <div className="field-grid">
+          <div className="field">
+            <label htmlFor="det-area">Area</label>
+            <input id="det-area" value={area} onChange={(e) => setArea(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="det-status">Status</label>
+            <select
+              id="det-status"
+              value={status}
+              onChange={(e) => setStatus(e.target.value as TaskStatus)}
+            >
+              <option value="triage">triage</option>
+              <option value="ready">ready</option>
+              <option value="deferred">deferred</option>
+              <option value="claimed">claimed</option>
+              <option value="waiting_on_human">waiting_on_human</option>
+              <option value="waiting_on_agent">waiting_on_agent</option>
+              <option value="in_review">in_review</option>
+              <option value="done">done</option>
+              <option value="wont_do">wont_do</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="det-owner">Owner</label>
+            <select
+              id="det-owner"
+              value={ownerType}
+              onChange={(e) => setOwnerType(e.target.value as OwnerType)}
+            >
+              <option value="human">Human</option>
+              <option value="shared">Shared</option>
+              <option value="agent">Agent</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="det-defer">Defer until</label>
+            <input id="det-defer" type="date" value={deferAt} onChange={(e) => setDeferAt(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="det-plan">Planned for</label>
+            <input
+              id="det-plan"
+              type="date"
+              value={plannedFor}
+              onChange={(e) => setPlannedFor(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="det-slot">Day slot</label>
+            <select
+              id="det-slot"
+              value={daySlot}
+              onChange={(e) => setDaySlot(e.target.value as DaySlot)}
+            >
+              <option value="day">Daytime</option>
+              <option value="evening">This Evening</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="det-deadline">Hard deadline</label>
+            <input
+              id="det-deadline"
+              type="date"
+              value={deadlineAt}
+              onChange={(e) => setDeadlineAt(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="det-rrule">Recurrence</label>
+            <input
+              id="det-rrule"
+              placeholder="weekly / every:2w"
+              value={rrule}
+              onChange={(e) => setRrule(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="det-notes">Notes</label>
+          <textarea
+            id="det-notes"
+            rows={3}
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+          />
+        </div>
+
+        <div className="field">
+          <label htmlFor="det-done-when">Done when (verification check)</label>
+          <input
+            id="det-done-when"
+            value={doneWhen}
+            onChange={(e) => setDoneWhen(e.target.value)}
+          />
+        </div>
+
+        {task.links.length > 0 && (
+          <div className="badge-row">
+            {task.links.map((l, idx) => (
+              <a
+                key={`${l.url}-${idx}`}
+                href={l.url}
+                target="_blank"
+                rel="noreferrer"
+                className="badge area"
+              >
+                {l.label || l.url}
+              </a>
+            ))}
+          </div>
+        )}
+
+        <div>
+          <div className="section-header">
+            <h2 className="section-title">Checklist ({task.checklist.length})</h2>
+          </div>
+          <div className="task-list">
+            {task.checklist.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`errand-item${item.checked ? ' checked' : ''}`}
+                onClick={() => void onToggleChecklist(task.id, item)}
+              >
+                <span className="errand-box">{item.checked ? '✓' : ''}</span>
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </div>
+          <div style={{ display: 'flex', gap: '0.45rem', marginBlockStart: '0.5rem' }}>
+            <input
+              className="search-input"
+              style={{ flex: '1 1 auto' }}
+              placeholder="Add checklist step..."
+              value={newStep}
+              onChange={(e) => setNewStep(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleAddStep();
+                }
+              }}
+            />
+            <button type="button" className="btn btn-sm" onClick={() => void handleAddStep()}>
+              Add Step
+            </button>
+          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="det-handoff">Hand off with reason</label>
+          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+            <input
+              id="det-handoff"
+              className="search-input"
+              style={{ flex: '1 1 180px' }}
+              placeholder="Reason for human or agent handoff..."
+              value={handoffReason}
+              onChange={(e) => setHandoffReason(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={async () => {
+                if (!handoffReason.trim()) return;
+                await onHandoff(task.id, 'agent', handoffReason.trim());
+                onClose();
+              }}
+            >
+              Hand off to Agent
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={async () => {
+                if (!handoffReason.trim()) return;
+                await onHandoff(task.id, 'human', handoffReason.trim());
+                onClose();
+              }}
+            >
+              Waiting on Me
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: '0.4rem' }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={async () => {
+                await onComplete(task.id, 'done');
+                onClose();
+              }}
+            >
+              Mark Done
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={async () => {
+                await onComplete(task.id, 'wont_do');
+                onClose();
+              }}
+            >
+              Won't Do
+            </button>
+          </div>
+          <button type="submit" className="btn btn-primary">
+            Save Changes
+          </button>
+        </div>
+      </form>
+    </dialog>
+  );
+}

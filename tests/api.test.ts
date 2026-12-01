@@ -7,13 +7,14 @@ import { openDatabase } from '../src/db/schema.ts';
 import { TaskStore } from '../src/db/store.ts';
 import { createApp } from '../src/server/app.ts';
 
-async function startTestServer(options?: { allowedTailscaleUser?: string }) {
+async function startTestServer(options?: { allowedTailscaleUser?: string; staticDir?: string }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-api-test-'));
   const db = openDatabase(path.join(dir, 'test.db'));
   const store = new TaskStore(db, { logsDir: path.join(dir, 'logs') });
   const { token } = store.createAuthToken('test', 'human', ['read', 'write', 'admin']);
   const { server, sse } = createApp({
     store,
+    staticDir: options?.staticDir,
     auth: { allowedTailscaleUser: options?.allowedTailscaleUser },
   });
 
@@ -128,5 +129,48 @@ test('API SSE stream pushes live delta frames on mutation', async () => {
     controller.abort();
   } finally {
     await srv.cleanup();
+  }
+});
+
+test('API serves static PWA shell and blocks path traversal while gating /api/*', async () => {
+  const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-static-test-'));
+  fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><html><body>Taskmaster</body></html>');
+  fs.writeFileSync(path.join(staticDir, 'sw.js'), 'self.skipWaiting();');
+  const srv = await startTestServer({ staticDir });
+  try {
+    const home = await fetch(`${srv.baseUrl}/`);
+    assert.equal(home.status, 200);
+    assert.match(home.headers.get('content-type') ?? '', /text\/html/);
+    assert.match(await home.text(), /Taskmaster/);
+
+    const sw = await fetch(`${srv.baseUrl}/sw.js`);
+    assert.equal(sw.status, 200);
+    assert.equal(sw.headers.get('cache-control'), 'no-cache');
+
+    const traversal = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const target = new URL(srv.baseUrl);
+      import('node:http')
+        .then(({ default: http }) => {
+          const req = http.request(
+            { hostname: target.hostname, port: target.port, path: '/%2e%2e/%2e%2e/etc/passwd', method: 'GET' },
+            (res) => {
+              let body = '';
+              res.on('data', (c) => (body += c));
+              res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+            },
+          );
+          req.on('error', reject);
+          req.end();
+        })
+        .catch(reject);
+    });
+    assert.notEqual(traversal.status, 200);
+    assert.doesNotMatch(traversal.body, /root:/);
+
+    const apiUnauth = await fetch(`${srv.baseUrl}/api/tasks`);
+    assert.equal(apiUnauth.status, 401);
+  } finally {
+    await srv.cleanup();
+    fs.rmSync(staticDir, { recursive: true, force: true });
   }
 });

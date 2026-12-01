@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { StoreError, type TaskStore } from '../db/store.ts';
 import type {
   ClaimTaskInput,
@@ -15,6 +17,60 @@ export interface AppOptions {
   store: TaskStore;
   auth?: AuthConfig;
   sse?: SseHub;
+  staticDir?: string;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+};
+
+function tryServeStatic(
+  method: string,
+  res: http.ServerResponse,
+  staticDir: string | undefined,
+  pathname: string,
+): boolean {
+  if (!staticDir || !fs.existsSync(staticDir)) return false;
+  if (pathname.includes('..') || decodeURIComponent(pathname).includes('..')) {
+    return false;
+  }
+  const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const resolvedRoot = path.resolve(staticDir);
+  let target = path.resolve(resolvedRoot, rel);
+  if (!target.startsWith(resolvedRoot + path.sep) && target !== resolvedRoot) {
+    return false;
+  }
+
+  if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+    // SPA fallback when requesting a non-asset route
+    if (path.extname(rel)) return false;
+    target = path.join(resolvedRoot, 'index.html');
+    if (!fs.existsSync(target)) return false;
+  }
+
+  const ext = path.extname(target).toLowerCase();
+  const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+  const cacheControl =
+    rel === 'sw.js' || target.endsWith('index.html') || rel === 'manifest.webmanifest'
+      ? 'no-cache'
+      : rel.startsWith('assets/')
+        ? 'public, max-age=31536000, immutable'
+        : 'public, max-age=3600';
+
+  const bytes = fs.readFileSync(target);
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': bytes.length,
+    'Cache-Control': cacheControl,
+  });
+  res.end(method === 'HEAD' ? undefined : bytes);
+  return true;
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -73,6 +129,15 @@ export function createApp(options: AppOptions): {
           sse_clients: sse.clientCount,
         });
         return;
+      }
+
+      if ((method === 'GET' || method === 'HEAD') && !pathname.startsWith('/api/')) {
+        const rawUrl = req.url ?? '/';
+        if (!rawUrl.includes('..') && !rawUrl.toLowerCase().includes('%2e%2e')) {
+          if (tryServeStatic(method, res, options.staticDir, pathname)) {
+            return;
+          }
+        }
       }
 
       const auth = authenticateRequest(req, store, authConfig);

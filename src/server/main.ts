@@ -22,9 +22,13 @@ ensureLocalTokenFile(store, TOKEN_PATH);
 const sse = new SseHub();
 sse.startKeepalive();
 
+const STATIC_DIR =
+  process.env.TASKMASTER_STATIC_DIR ?? path.resolve(import.meta.dirname, '../../dist/web');
+
 const { server } = createApp({
   store,
   sse,
+  staticDir: STATIC_DIR,
   auth: {
     allowedTailscaleUser: process.env.TASKMASTER_ALLOWED_TAILSCALE_USER,
     staticToken: process.env.TASKMASTER_TOKEN,
