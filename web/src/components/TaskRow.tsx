@@ -87,6 +87,25 @@ export function TaskRow({
             <span className={`task-title${isClosed ? ' done-text' : ''}`}>{task.title}</span>
           </div>
 
+          {task.notes && <div className="task-notes-preview">{task.notes}</div>}
+
+          {task.links.length > 0 && (
+            <div className="link-pills">
+              {task.links.map((link, idx) => (
+                <a
+                  key={`${link.url}-${idx}`}
+                  href={link.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={`link-pill${link.kind === 'gmail' ? ' gmail' : ''}`}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {link.label}
+                </a>
+              ))}
+            </div>
+          )}
+
           <div className="badge-row">
             <span className="badge area">{task.area}</span>
             {task.source_kind === 'github' && task.external_ref && (

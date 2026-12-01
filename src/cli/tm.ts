@@ -107,6 +107,7 @@ Commands:
   tm done <id-or-num> [--proof '{"check":"ok"}'] [--actor name]
   tm wont-do <id-or-num> [--note "..."]
   tm sync [--since 0 | github]
+  tm import <markdown-file> [--key slug] [--area X] [--include-done]
   tm verify gmail
   tm token create <label> [--actor name]`);
 }
@@ -303,6 +304,22 @@ async function main(): Promise<void> {
     }
     const since = asString(flags.since) ?? '0';
     const data = await api<unknown>('GET', `/api/sync?since_seq=${encodeURIComponent(since)}`);
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+
+  if (cmd === 'import') {
+    const filePath = pos[0];
+    if (!filePath) throw new Error('Usage: tm import <markdown-file>');
+    const absPath = path.resolve(filePath);
+    const markdown = fs.readFileSync(absPath, 'utf8');
+    const data = await api<unknown>('POST', '/api/import/markdown', {
+      markdown,
+      project_key: asString(flags.key),
+      area: asString(flags.area),
+      include_done: Boolean(flags['include-done']),
+      source_file: absPath,
+    });
     console.log(JSON.stringify(data, null, 2));
     return;
   }

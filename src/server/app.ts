@@ -6,6 +6,7 @@ import {
   syncGitHubRepos,
   type GhRunner,
 } from '../adapters/github.ts';
+import { importChecklistMarkdown } from '../adapters/importer.ts';
 import {
   createTemplate,
   deleteTemplate,
@@ -271,6 +272,29 @@ export function createApp(options: AppOptions): {
         }
         const created = store.createAuthToken(body.label.trim(), body.actor ?? auth.actor, body.scopes);
         sendJson(res, 201, created);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/import/markdown') {
+        const body = await readJsonBody<{
+          markdown: string;
+          project_key?: string;
+          area?: string;
+          include_done?: boolean;
+          source_file?: string;
+        }>(req);
+        if (!body.markdown?.trim()) {
+          sendJson(res, 400, { error: 'markdown content is required', code: 'VALIDATION_ERROR' });
+          return;
+        }
+        const resImport = importChecklistMarkdown(store, body.markdown, {
+          projectKey: body.project_key,
+          area: body.area,
+          includeDone: body.include_done,
+          sourceFile: body.source_file,
+          actor: auth.actor,
+        });
+        sendJson(res, 200, resImport);
         return;
       }
 

@@ -9,15 +9,16 @@ import { TaskRow } from './components/TaskRow.tsx';
 import { TemplatesModal } from './components/TemplatesModal.tsx';
 import { SyncEngine, type EngineSnapshot } from './sync/engine.ts';
 
-type PrimaryViewKey = 'inbox' | 'today' | 'ready' | 'waiting' | 'errands';
+type PrimaryViewKey = 'inbox' | 'today' | 'ready' | 'waiting' | 'errands' | 'projects';
 type ViewKey = PrimaryViewKey | 'closed';
 
 const NAV_ITEMS: Array<{ key: PrimaryViewKey; label: string; short: string; chord: string }> = [
   { key: 'inbox', label: 'Inbox', short: 'Inbox', chord: 'G I' },
   { key: 'today', label: 'Today', short: 'Today', chord: 'G T' },
   { key: 'ready', label: 'Ready', short: 'Ready', chord: 'G R' },
-  { key: 'waiting', label: 'Waiting & Review', short: 'Waiting', chord: 'G W' },
-  { key: 'errands', label: 'Errands & Lists', short: 'Errands', chord: 'G E' },
+  { key: 'waiting', label: 'Waiting & Review', short: 'Wait', chord: 'G W' },
+  { key: 'errands', label: 'Errands & Lists', short: 'Lists', chord: 'G E' },
+  { key: 'projects', label: 'Projects', short: 'Proj', chord: 'G P' },
 ];
 
 export function App() {
@@ -40,6 +41,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
 
   const searchRef = useRef<HTMLInputElement>(null);
   const pendingChord = useRef<string | null>(null);
@@ -76,6 +78,7 @@ export function App() {
         else if (key === 'r') setView('ready');
         else if (key === 'w') setView('waiting');
         else if (key === 'e') setView('errands');
+        else if (key === 'p') setView('projects');
         return;
       }
 
@@ -104,6 +107,24 @@ export function App() {
   );
   const hasOpenBlocker = (t: TaskView) => t.blocked_by.some((id) => openSet.has(id));
 
+  const projects = useMemo(() => {
+    const childrenByParent = new Map<string, TaskView[]>();
+    for (const t of snap.tasks) {
+      if (t.parent_id) {
+        const list = childrenByParent.get(t.parent_id) ?? [];
+        list.push(t);
+        childrenByParent.set(t.parent_id, list);
+      }
+    }
+    return snap.tasks
+      .filter((t) => childrenByParent.has(t.id))
+      .map((parent) => {
+        const children = childrenByParent.get(parent.id) ?? [];
+        const doneCount = children.filter((c) => TERMINAL_STATUSES.has(c.status)).length;
+        return { parent, children, doneCount };
+      });
+  }, [snap.tasks]);
+
   const counts = useMemo(() => {
     const inbox = snap.tasks.filter((t) => t.status === 'triage').length;
     const today = snap.tasks.filter((t) => isTaskForToday(t, nowIso) && !hasOpenBlocker(t)).length;
@@ -118,8 +139,8 @@ export function App() {
         !TERMINAL_STATUSES.has(t.status) &&
         (t.area === 'errands' || t.area === 'shopping' || t.checklist.length > 0),
     ).length;
-    return { inbox, today, ready, waiting, errands };
-  }, [snap.tasks, nowIso, openSet]);
+    return { inbox, today, ready, waiting, errands, projects: projects.length };
+  }, [snap.tasks, nowIso, openSet, projects.length]);
 
   const areas = useMemo(() => {
     const set = new Set<string>();
@@ -155,6 +176,9 @@ export function App() {
           (t.area === 'errands' || t.area === 'shopping' || t.checklist.length > 0)
         );
       }
+      if (view === 'projects') {
+        return Boolean(t.parent_id);
+      }
       return TERMINAL_STATUSES.has(t.status);
     });
   }, [snap.tasks, view, areaFilter, sourceFilter, search, nowIso, openSet]);
@@ -188,6 +212,7 @@ export function App() {
     { id: 'v-ready', label: 'Go to Ready', hint: 'G R', run: () => setView('ready') },
     { id: 'v-waiting', label: 'Go to Waiting & Review', hint: 'G W', run: () => setView('waiting') },
     { id: 'v-errands', label: 'Go to Errands & Lists', hint: 'G E', run: () => setView('errands') },
+    { id: 'v-projects', label: 'Go to Projects', hint: 'G P', run: () => setView('projects') },
     { id: 'v-closed', label: 'Go to Completed / Closed', run: () => setView('closed') },
     { id: 'sync', label: 'Sync Now', run: () => void engine.syncNow() },
     { id: 'sync-gh', label: 'Sync GitHub Issues', run: () => void engine.syncGitHub() },
@@ -447,6 +472,70 @@ export function App() {
                 <div className="empty-state">No active errands or checklist tasks.</div>
               )}
             </>
+          ) : view === 'projects' ? (
+            projects.length > 0 ? (
+              projects.map(({ parent, children, doneCount }) => {
+                const q = search.trim().toLowerCase();
+                const filteredChildren = children.filter((c) => {
+                  if (areaFilter !== 'all' && c.area !== areaFilter) return false;
+                  if (
+                    q &&
+                    !c.title.toLowerCase().includes(q) &&
+                    !c.notes.toLowerCase().includes(q)
+                  ) {
+                    return false;
+                  }
+                  return true;
+                });
+                const isCollapsed = Boolean(collapsedProjects[parent.id]);
+                const pct = children.length > 0 ? Math.round((doneCount / children.length) * 100) : 0;
+                const activeChildren = filteredChildren.filter((c) => !TERMINAL_STATUSES.has(c.status));
+                const closedChildren = filteredChildren.filter((c) => TERMINAL_STATUSES.has(c.status));
+                return (
+                  <div key={parent.id} className="project-card">
+                    <div className="dialog-header">
+                      <div>
+                        <strong style={{ cursor: 'pointer' }} onClick={() => setSelectedTaskId(parent.id)}>
+                          #{parent.num} {parent.title}
+                        </strong>
+                        <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                          {doneCount}/{children.length} done ({pct}%) · {activeChildren.length} open
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          setCollapsedProjects((prev) => ({ ...prev, [parent.id]: !isCollapsed }))
+                        }
+                      >
+                        {isCollapsed ? 'Expand' : 'Collapse'}
+                      </button>
+                    </div>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ inlineSize: `${pct}%` }} />
+                    </div>
+                    {!isCollapsed && (
+                      <div className="task-list">
+                        {activeChildren.map(renderTaskRow)}
+                        {closedChildren.length > 0 && (
+                          <details>
+                            <summary style={{ cursor: 'pointer', color: 'var(--text-muted)', fontSize: '0.84rem' }}>
+                              Completed ({closedChildren.length})
+                            </summary>
+                            <div className="task-list" style={{ marginBlockStart: '0.5rem' }}>
+                              {closedChildren.map(renderTaskRow)}
+                            </div>
+                          </details>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            ) : (
+              <div className="empty-state">No parent projects with subtasks yet.</div>
+            )
           ) : view === 'waiting' ? (
             <>
               {(
