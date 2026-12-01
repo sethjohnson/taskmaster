@@ -7,6 +7,8 @@ interface TaskRowProps {
   activeView: string;
   filteredArea: string | null;
   focused?: boolean;
+  justCompleted?: boolean;
+  closingRemotePending?: boolean;
   onOpen: (task: TaskView) => void;
   onOpenEmail: (link: TaskLink) => void;
   onComplete: (task: TaskView) => void;
@@ -29,6 +31,8 @@ export function TaskRow({
   activeView,
   filteredArea,
   focused = false,
+  justCompleted = false,
+  closingRemotePending = false,
   onOpen,
   onOpenEmail,
   onComplete,
@@ -159,6 +163,10 @@ export function TaskRow({
     metaSegments.push({ text: `blocked (${task.blocked_by.length})` });
   }
 
+  if (closingRemotePending) {
+    metaSegments.push({ text: 'closing on GitHub… (tap ✓ to cancel)', tone: 'warn' });
+  }
+
   for (const tag of task.tags.slice(0, 2)) {
     metaSegments.push({ text: `#${tag}` });
   }
@@ -171,7 +179,7 @@ export function TaskRow({
 
   return (
     <div
-      className={`task-row-wrap${focused ? ' row-focused' : ''}`}
+      className={`task-row-wrap${focused ? ' row-focused' : ''}${isClosed ? ' row-closed' : ''}${justCompleted ? ' just-completed' : ''}`}
       data-task-id={task.id}
       tabIndex={0}
       onKeyDown={(e) => {
@@ -205,11 +213,15 @@ export function TaskRow({
       >
         <button
           type="button"
-          className={`check-circle${isClosed ? ' done' : ''}`}
+          className={`check-circle${isClosed ? ' done' : ''}${justCompleted ? ' pop' : ''}`}
           aria-label={isClosed ? `Reopen ${task.title}` : `Mark ${task.title} done`}
           onClick={() => (isClosed ? onReopen(task) : onComplete(task))}
         >
-          {isClosed ? '✓' : ''}
+          {isClosed ? (
+            <svg className="check-svg" viewBox="0 0 24 24" aria-hidden="true">
+              <polyline points="5 12.5 10 17.5 19 7" />
+            </svg>
+          ) : null}
         </button>
 
         <div className="task-body" onClick={() => onOpen(task)}>

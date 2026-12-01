@@ -83,12 +83,17 @@ export function App() {
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [pendingUndo, setPendingUndo] = useState<PendingUndoItem | null>(null);
   const [hiddenTaskIds, setHiddenTaskIds] = useState<Set<string>>(() => new Set());
+  const [justCompletedIds, setJustCompletedIds] = useState<Set<string>>(() => new Set());
+  const [pendingRemoteClose, setPendingRemoteClose] = useState<Record<string, number>>({});
+  const [showCompletedToday, setShowCompletedToday] = useState(true);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const pendingChord = useRef<string | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const pendingUndoRef = useRef<PendingUndoItem | null>(null);
+  const pendingRemoteCloseRef = useRef<Record<string, number>>({});
   pendingUndoRef.current = pendingUndo;
+  pendingRemoteCloseRef.current = pendingRemoteClose;
 
   const scope = scopesByView[view] ?? 'all';
   const setScopeForView = (nextScope: ScopeFilter) => {
@@ -338,9 +343,29 @@ export function App() {
     };
   }, [snap.tasks, hiddenTaskIds, nowIso, hasOpenBlocker, projects.length]);
 
+  const completedTodayTasks = useMemo(() => {
+    return snap.tasks.filter((t) => {
+      if (!TERMINAL_STATUSES.has(t.status) && !justCompletedIds.has(t.id)) return false;
+      if (!matchesActiveFilters(t)) return false;
+      if (justCompletedIds.has(t.id)) return false; // still lingering in-place for ~1.2s
+      if (!t.closed_at || toLocalDateKey(t.closed_at) !== todayKey) return false;
+      if (view === 'errands') return t.is_list || t.area === 'errands';
+      if (view === 'inbox') return false;
+      if (view === 'projects') return false;
+      return true;
+    });
+  }, [snap.tasks, justCompletedIds, matchesActiveFilters, todayKey, view]);
+
   const visibleTasks = useMemo(() => {
     return snap.tasks.filter((t) => {
       if (!matchesActiveFilters(t)) return false;
+      // Keep newly checked items in-place during the brief 1.2s animation window
+      if (justCompletedIds.has(t.id)) {
+        if (view === 'inbox') return t.status === 'done' || t.status === 'triage';
+        if (view === 'today') return true;
+        if (view === 'ready') return true;
+        if (view === 'errands') return t.is_list || t.area === 'errands';
+      }
       if (view === 'inbox') return t.status === 'triage';
       if (view === 'today') return isTaskForToday(t, nowIso) && !hasOpenBlocker(t);
       if (view === 'ready') {
@@ -357,17 +382,62 @@ export function App() {
       }
       return TERMINAL_STATUSES.has(t.status);
     });
-  }, [snap.tasks, view, matchesActiveFilters, nowIso, hasOpenBlocker]);
+  }, [snap.tasks, view, matchesActiveFilters, nowIso, hasOpenBlocker, justCompletedIds]);
 
-  const handleCompleteWithUndo = useCallback(
+  const handleCompleteInPlace = useCallback(
     (task: TaskView) => {
-      const label =
-        task.source_kind === 'github' && task.external_ref
-          ? `Closed ${task.external_ref} on GitHub`
-          : `Completed #${task.num}`;
-      scheduleUndoAction(task, label, () => engine.completeTask(task.id, { status: 'done' }));
+      // Linger in-place for 1.2s so the spring check + ring burst + strikethrough play visibly
+      setJustCompletedIds((prev) => {
+        const next = new Set(prev);
+        next.add(task.id);
+        return next;
+      });
+      window.setTimeout(() => {
+        setJustCompletedIds((prev) => {
+          const next = new Set(prev);
+          next.delete(task.id);
+          return next;
+        });
+      }, 1200);
+
+      if (task.source_kind === 'github') {
+        // Hold remote GitHub close for 4s while row stays checked in-place; tapping checkmark cancels
+        const timer = window.setTimeout(() => {
+          setPendingRemoteClose((prev) => {
+            const next = { ...prev };
+            delete next[task.id];
+            return next;
+          });
+          void engine.completeTask(task.id, { status: 'done' });
+        }, 4000);
+        setPendingRemoteClose((prev) => ({ ...prev, [task.id]: timer }));
+        return;
+      }
+
+      void engine.completeTask(task.id, { status: 'done' });
     },
-    [engine, scheduleUndoAction],
+    [engine],
+  );
+
+  const handleReopenTask = useCallback(
+    (task: TaskView) => {
+      const pendingTimer = pendingRemoteCloseRef.current[task.id];
+      if (pendingTimer) {
+        window.clearTimeout(pendingTimer);
+        setPendingRemoteClose((prev) => {
+          const next = { ...prev };
+          delete next[task.id];
+          return next;
+        });
+      }
+      setJustCompletedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(task.id);
+        return next;
+      });
+      void engine.reopenTask(task.id);
+    },
+    [engine],
   );
 
   const handleSkipRequest = useCallback(
@@ -483,9 +553,9 @@ export function App() {
         if (key === 'x') {
           e.preventDefault();
           if (TERMINAL_STATUSES.has(focusedTask.status)) {
-            void engine.reopenTask(focusedTask.id);
+            handleReopenTask(focusedTask);
           } else {
-            handleCompleteWithUndo(focusedTask);
+            handleCompleteInPlace(focusedTask);
           }
         } else if (key === 't') {
           e.preventDefault();
@@ -508,7 +578,8 @@ export function App() {
     focusedTaskId,
     engine,
     triggerUndo,
-    handleCompleteWithUndo,
+    handleCompleteInPlace,
+    handleReopenTask,
     handlePlanToday,
     handleDeferTomorrowWithUndo,
   ]);
@@ -551,22 +622,28 @@ export function App() {
     { id: 'settings', label: 'Open Areas & iPhone Setup', run: () => setSettingsOpen(true) },
   ];
 
-  const renderTaskRow = (task: TaskView) => (
-    <TaskRow
-      key={task.id}
-      task={task}
-      activeView={view}
-      filteredArea={areaFilter}
-      focused={focusedTaskId === task.id}
-      onOpen={(t) => setSelectedTaskId(t.id)}
-      onOpenEmail={(link) => setEmailLink(link)}
-      onComplete={handleCompleteWithUndo}
-      onReopen={(t) => void engine.reopenTask(t.id)}
-      onPlanToday={handlePlanToday}
-      onDeferTomorrow={handleDeferTomorrowWithUndo}
-      onWontDo={handleSkipRequest}
-    />
-  );
+  const renderTaskRow = (task: TaskView) => {
+    const isPendingRemote = Boolean(pendingRemoteClose[task.id]);
+    const displayTask: TaskView = isPendingRemote ? { ...task, status: 'done' } : task;
+    return (
+      <TaskRow
+        key={task.id}
+        task={displayTask}
+        activeView={view}
+        filteredArea={areaFilter}
+        focused={focusedTaskId === task.id}
+        justCompleted={justCompletedIds.has(task.id)}
+        closingRemotePending={isPendingRemote}
+        onOpen={(t) => setSelectedTaskId(t.id)}
+        onOpenEmail={(link) => setEmailLink(link)}
+        onComplete={handleCompleteInPlace}
+        onReopen={handleReopenTask}
+        onPlanToday={handlePlanToday}
+        onDeferTomorrow={handleDeferTomorrowWithUndo}
+        onWontDo={handleSkipRequest}
+      />
+    );
+  };
 
   const daytimeToday = visibleTasks.filter((t) => t.day_slot !== 'evening');
   const eveningToday = visibleTasks.filter((t) => t.day_slot === 'evening');
@@ -896,6 +973,23 @@ export function App() {
                   <div className="task-list">{eveningToday.map(renderTaskRow)}</div>
                 </section>
               )}
+              {completedTodayTasks.length > 0 && (
+                <section className="completed-today-section">
+                  <div className="section-header">
+                    <button
+                      type="button"
+                      className="completed-toggle-btn"
+                      onClick={() => setShowCompletedToday((v) => !v)}
+                    >
+                      <span>Completed Today ({completedTodayTasks.length})</span>
+                      <span>{showCompletedToday ? '▾' : '▸'}</span>
+                    </button>
+                  </div>
+                  {showCompletedToday && (
+                    <div className="task-list">{completedTodayTasks.map(renderTaskRow)}</div>
+                  )}
+                </section>
+              )}
             </>
           ) : view === 'errands' ? (
             <>
@@ -937,7 +1031,7 @@ export function App() {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => handleCompleteWithUndo(task)}
+                          onClick={() => handleCompleteInPlace(task)}
                         >
                           Done
                         </button>
@@ -1053,9 +1147,47 @@ export function App() {
               })}
             </>
           ) : visibleTasks.length > 0 ? (
-            <div className="task-list">{visibleTasks.map(renderTaskRow)}</div>
+            <>
+              <div className="task-list">{visibleTasks.map(renderTaskRow)}</div>
+              {view !== 'closed' && completedTodayTasks.length > 0 && (
+                <section className="completed-today-section">
+                  <div className="section-header">
+                    <button
+                      type="button"
+                      className="completed-toggle-btn"
+                      onClick={() => setShowCompletedToday((v) => !v)}
+                    >
+                      <span>Completed Today ({completedTodayTasks.length})</span>
+                      <span>{showCompletedToday ? '▾' : '▸'}</span>
+                    </button>
+                  </div>
+                  {showCompletedToday && (
+                    <div className="task-list">{completedTodayTasks.map(renderTaskRow)}</div>
+                  )}
+                </section>
+              )}
+            </>
           ) : (
-            <div className="empty-state">No tasks match in this view.</div>
+            <>
+              <div className="empty-state">No tasks match in this view.</div>
+              {view !== 'closed' && completedTodayTasks.length > 0 && (
+                <section className="completed-today-section">
+                  <div className="section-header">
+                    <button
+                      type="button"
+                      className="completed-toggle-btn"
+                      onClick={() => setShowCompletedToday((v) => !v)}
+                    >
+                      <span>Completed Today ({completedTodayTasks.length})</span>
+                      <span>{showCompletedToday ? '▾' : '▸'}</span>
+                    </button>
+                  </div>
+                  {showCompletedToday && (
+                    <div className="task-list">{completedTodayTasks.map(renderTaskRow)}</div>
+                  )}
+                </section>
+              )}
+            </>
           )}
         </div>
       </main>
@@ -1138,7 +1270,7 @@ export function App() {
         onComplete={(id, st) => {
           const target = snap.tasks.find((t) => t.id === id);
           if (target && st === 'done') {
-            handleCompleteWithUndo(target);
+            handleCompleteInPlace(target);
             return Promise.resolve();
           }
           if (target && st === 'wont_do') {
@@ -1147,7 +1279,14 @@ export function App() {
           }
           return engine.completeTask(id, { status: st });
         }}
-        onReopen={(id) => engine.reopenTask(id)}
+        onReopen={(id) => {
+          const target = snap.tasks.find((t) => t.id === id);
+          if (target) {
+            handleReopenTask(target);
+            return Promise.resolve();
+          }
+          return engine.reopenTask(id);
+        }}
         onHandoff={(id, to, reason) => engine.handoffTask(id, { to, reason })}
         onToggleChecklist={(id, item) => engine.toggleChecklistItem(id, item)}
         onAddChecklist={(id, label) => engine.addChecklistItem(id, label)}
