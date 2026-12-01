@@ -1,0 +1,204 @@
+export type SourceKind = 'local' | 'github';
+
+export type TaskStatus =
+  | 'triage'
+  | 'ready'
+  | 'deferred'
+  | 'claimed'
+  | 'waiting_on_human'
+  | 'waiting_on_agent'
+  | 'in_review'
+  | 'done'
+  | 'wont_do';
+
+export type OwnerType = 'human' | 'agent' | 'shared';
+export type DaySlot = 'day' | 'evening';
+export type RecurrenceMode = 'after_completion' | 'on_schedule';
+export type TaskSize = 's' | 'm' | 'l';
+
+export interface TaskLink {
+  label: string;
+  url: string;
+  kind?: 'url' | 'file' | 'discord' | 'gmail' | 'github' | 'commit';
+}
+
+export interface ChecklistItem {
+  id: string;
+  task_id: string;
+  label: string;
+  checked: boolean;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentLease {
+  task_id: string;
+  agent_id: string;
+  session_id: string | null;
+  workspace: string | null;
+  branch: string | null;
+  acquired_at: string;
+  heartbeat_at: string;
+  expires_at: string;
+}
+
+export interface TaskEvent {
+  id: number;
+  task_id: string;
+  actor: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  num: number;
+  source_kind: SourceKind;
+  external_ref: string | null;
+  parent_id: string | null;
+  title: string;
+  notes: string;
+  area: string;
+  tags: string[];
+  status: TaskStatus;
+  owner_type: OwnerType;
+  assignee: string | null;
+  size: TaskSize | null;
+  priority: number;
+  defer_at: string | null;
+  planned_for: string | null;
+  day_slot: DaySlot | null;
+  deadline_at: string | null;
+  rrule: string | null;
+  recurrence_mode: RecurrenceMode | null;
+  done_when: string | null;
+  links: TaskLink[];
+  rev: number;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+}
+
+export interface TaskView extends TaskRecord {
+  checklist: ChecklistItem[];
+  blocked_by: string[];
+  blocking: string[];
+  lease: AgentLease | null;
+  is_overdue: boolean;
+  is_available: boolean;
+}
+
+export interface CreateTaskInput {
+  id?: string;
+  client_mutation_id?: string;
+  source_kind?: SourceKind;
+  external_ref?: string | null;
+  parent_id?: string | null;
+  title: string;
+  notes?: string;
+  area?: string;
+  tags?: string[];
+  status?: TaskStatus;
+  owner_type?: OwnerType;
+  assignee?: string | null;
+  size?: TaskSize | null;
+  priority?: number;
+  defer_at?: string | null;
+  planned_for?: string | null;
+  day_slot?: DaySlot | null;
+  deadline_at?: string | null;
+  rrule?: string | null;
+  recurrence_mode?: RecurrenceMode | null;
+  done_when?: string | null;
+  links?: TaskLink[];
+  checklist?: string[];
+  blocked_by?: string[];
+  actor?: string;
+}
+
+export interface UpdateTaskInput {
+  client_mutation_id?: string;
+  title?: string;
+  notes?: string;
+  area?: string;
+  tags?: string[];
+  status?: TaskStatus;
+  owner_type?: OwnerType;
+  assignee?: string | null;
+  size?: TaskSize | null;
+  priority?: number;
+  parent_id?: string | null;
+  defer_at?: string | null;
+  planned_for?: string | null;
+  day_slot?: DaySlot | null;
+  deadline_at?: string | null;
+  rrule?: string | null;
+  recurrence_mode?: RecurrenceMode | null;
+  done_when?: string | null;
+  links?: TaskLink[];
+  actor?: string;
+  reason?: string;
+}
+
+export interface ClaimTaskInput {
+  client_mutation_id?: string;
+  agent_id: string;
+  session_id?: string | null;
+  workspace?: string | null;
+  branch?: string | null;
+  ttl_seconds?: number;
+}
+
+export interface HandoffInput {
+  client_mutation_id?: string;
+  to: 'human' | 'agent';
+  assignee?: string | null;
+  reason: string;
+  actor?: string;
+  release_lease?: boolean;
+}
+
+export interface CompleteTaskInput {
+  client_mutation_id?: string;
+  status?: 'done' | 'wont_do';
+  actor?: string;
+  proof?: Record<string, unknown> | null;
+  note?: string;
+}
+
+export interface SyncDelta {
+  seq: number;
+  entity_type: 'task' | 'checklist' | 'dependency' | 'lease';
+  entity_id: string;
+  op: 'upsert' | 'delete';
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface SyncResponse {
+  latest_seq: number;
+  deltas: SyncDelta[];
+}
+
+export interface ListFilter {
+  view?: 'inbox' | 'today' | 'ready' | 'waiting' | 'review' | 'all' | 'closed';
+  area?: string;
+  status?: TaskStatus;
+  owner_type?: OwnerType;
+  source_kind?: SourceKind;
+  assignee?: string;
+  now?: string;
+}
+
+export const TERMINAL_STATUSES: ReadonlySet<TaskStatus> = new Set(['done', 'wont_do']);
+export const ACTIVE_OPEN_STATUSES: ReadonlySet<TaskStatus> = new Set([
+  'triage',
+  'ready',
+  'deferred',
+  'claimed',
+  'waiting_on_human',
+  'waiting_on_agent',
+  'in_review',
+]);

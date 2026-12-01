@@ -1,0 +1,292 @@
+import http from 'node:http';
+import { StoreError, type TaskStore } from '../db/store.ts';
+import type {
+  ClaimTaskInput,
+  CompleteTaskInput,
+  CreateTaskInput,
+  HandoffInput,
+  ListFilter,
+  UpdateTaskInput,
+} from '../shared/types.ts';
+import { authenticateRequest, type AuthConfig } from './auth.ts';
+import { SseHub } from './sse.ts';
+
+export interface AppOptions {
+  store: TaskStore;
+  auth?: AuthConfig;
+  sse?: SseHub;
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+async function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promise<T> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new StoreError('Request body too large', 413, 'PAYLOAD_TOO_LARGE');
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {} as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new StoreError('Invalid JSON body', 400, 'INVALID_JSON');
+  }
+}
+
+export function createApp(options: AppOptions): {
+  server: http.Server;
+  sse: SseHub;
+} {
+  const { store } = options;
+  const authConfig = options.auth ?? {};
+  const sse = options.sse ?? new SseHub();
+
+  const prevOnDeltas = store.onDeltas;
+  store.onDeltas = (deltas) => {
+    if (prevOnDeltas) prevOnDeltas(deltas);
+    sse.broadcast(deltas);
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const method = req.method ?? 'GET';
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const pathname = url.pathname;
+
+    try {
+      if (method === 'GET' && pathname === '/api/health') {
+        sendJson(res, 200, {
+          ok: true,
+          latest_seq: store.getLatestSeq(),
+          sse_clients: sse.clientCount,
+        });
+        return;
+      }
+
+      const auth = authenticateRequest(req, store, authConfig);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized', code: 'UNAUTHORIZED' });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/events') {
+        sse.subscribe(req, res, store.getLatestSeq());
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/sync') {
+        const sinceSeq = Number.parseInt(url.searchParams.get('since_seq') ?? '0', 10);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '500', 10);
+        sendJson(
+          res,
+          200,
+          store.getSyncSince(Number.isFinite(sinceSeq) ? sinceSeq : 0, Number.isFinite(limit) ? limit : 500),
+        );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/tasks') {
+        const filter: ListFilter = {
+          view: (url.searchParams.get('view') as ListFilter['view']) ?? undefined,
+          area: url.searchParams.get('area') ?? undefined,
+          status: (url.searchParams.get('status') as ListFilter['status']) ?? undefined,
+          owner_type: (url.searchParams.get('owner_type') as ListFilter['owner_type']) ?? undefined,
+          source_kind: (url.searchParams.get('source_kind') as ListFilter['source_kind']) ?? undefined,
+          assignee: url.searchParams.get('assignee') ?? undefined,
+          now: url.searchParams.get('now') ?? undefined,
+        };
+        sendJson(res, 200, { tasks: store.listTasks(filter), latest_seq: store.getLatestSeq() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/tasks') {
+        const body = await readJsonBody<CreateTaskInput>(req);
+        const created = store.createTask({ ...body, actor: body.actor ?? auth.actor });
+        sendJson(res, 201, { task: created });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/capture') {
+        const body = await readJsonBody<{
+          text?: string;
+          title?: string;
+          url?: string;
+          area?: string;
+          client_mutation_id?: string;
+        }>(req);
+        const baseInput = body.text
+          ? store.parseQuickCapture(body.text)
+          : { title: body.title ?? '', area: body.area ?? 'inbox', status: 'triage' as const };
+        if (body.area && !baseInput.area) baseInput.area = body.area;
+        if (body.url) {
+          baseInput.links = [{ label: 'Source', url: body.url, kind: 'url' }];
+        }
+        const created = store.createTask({
+          ...baseInput,
+          client_mutation_id: body.client_mutation_id,
+          actor: auth.actor,
+        });
+        sendJson(res, 201, { task: created });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/tokens') {
+        if (!auth.scopes.includes('admin')) {
+          sendJson(res, 403, { error: 'Admin scope required', code: 'FORBIDDEN' });
+          return;
+        }
+        const body = await readJsonBody<{ label: string; actor?: string; scopes?: string[] }>(req);
+        if (!body.label?.trim()) {
+          sendJson(res, 400, { error: 'Token label is required', code: 'VALIDATION_ERROR' });
+          return;
+        }
+        const created = store.createAuthToken(body.label.trim(), body.actor ?? auth.actor, body.scopes);
+        sendJson(res, 201, created);
+        return;
+      }
+
+      // Task-scoped routes: /api/tasks/:ref/...
+      const taskMatch = /^\/api\/tasks\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+      if (taskMatch) {
+        const ref = decodeURIComponent(taskMatch[1]);
+        const sub = taskMatch[2] ?? '';
+
+        if (method === 'GET' && sub === '') {
+          const task = store.getTask(ref);
+          const events = store.getTaskEvents(ref);
+          sendJson(res, 200, { task, events });
+          return;
+        }
+        if (method === 'PATCH' && sub === '') {
+          const body = await readJsonBody<UpdateTaskInput>(req);
+          const task = store.updateTask(ref, { ...body, actor: body.actor ?? auth.actor });
+          sendJson(res, 200, { task });
+          return;
+        }
+        if (method === 'DELETE' && sub === '') {
+          sendJson(res, 200, store.deleteTask(ref));
+          return;
+        }
+        if (method === 'POST' && sub === 'claim') {
+          const body = await readJsonBody<ClaimTaskInput>(req);
+          const task = store.claimTask(ref, { ...body, agent_id: body.agent_id || auth.actor });
+          sendJson(res, 200, { task });
+          return;
+        }
+        if (method === 'POST' && sub === 'heartbeat') {
+          const body = await readJsonBody<{ agent_id?: string; ttl_seconds?: number; note?: string }>(req);
+          const task = store.heartbeatLease(ref, body.agent_id ?? auth.actor, body.ttl_seconds, body.note);
+          sendJson(res, 200, { task });
+          return;
+        }
+        if (method === 'POST' && sub === 'release') {
+          const body = await readJsonBody<{ reason?: string }>(req);
+          const task = store.releaseLease(ref, auth.actor, body.reason);
+          sendJson(res, 200, { task });
+          return;
+        }
+        if (method === 'POST' && sub === 'handoff') {
+          const body = await readJsonBody<HandoffInput>(req);
+          const task = store.handoffTask(ref, { ...body, actor: body.actor ?? auth.actor });
+          sendJson(res, 200, { task });
+          return;
+        }
+        if (method === 'POST' && sub === 'review') {
+          const body = await readJsonBody<{
+            proof: Record<string, unknown>;
+            note?: string;
+            client_mutation_id?: string;
+          }>(req);
+          const task = store.submitForReview(ref, {
+            actor: auth.actor,
+            proof: body.proof ?? {},
+            note: body.note,
+            client_mutation_id: body.client_mutation_id,
+          });
+          sendJson(res, 200, { task });
+          return;
+        }
+        if (method === 'POST' && sub === 'complete') {
+          const body = await readJsonBody<CompleteTaskInput>(req);
+          const result = store.completeTask(ref, { ...body, actor: body.actor ?? auth.actor });
+          sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'POST' && sub === 'checklists') {
+          const body = await readJsonBody<{ label: string; position?: number; client_mutation_id?: string }>(
+            req,
+          );
+          const item = store.addChecklistItem(ref, body.label, body);
+          sendJson(res, 201, { item });
+          return;
+        }
+        if (method === 'POST' && sub === 'dependencies') {
+          const body = await readJsonBody<{ blocked_by: string }>(req);
+          const task = store.addDependency(ref, body.blocked_by);
+          sendJson(res, 200, { task });
+          return;
+        }
+        const depDeleteMatch = /^dependencies\/([^/]+)$/.exec(sub);
+        if (method === 'DELETE' && depDeleteMatch) {
+          const task = store.removeDependency(ref, decodeURIComponent(depDeleteMatch[1]));
+          sendJson(res, 200, { task });
+          return;
+        }
+        if (method === 'GET' && sub === 'logs') {
+          const tail = Number.parseInt(url.searchParams.get('tail') ?? '50', 10);
+          sendJson(res, 200, { entries: store.readTaskLog(ref, Number.isFinite(tail) ? tail : 50) });
+          return;
+        }
+        if (method === 'POST' && sub === 'logs') {
+          const body = await readJsonBody<Record<string, unknown>>(req);
+          const logPath = store.appendTaskLog(ref, { actor: auth.actor, ...body });
+          sendJson(res, 201, { path: logPath });
+          return;
+        }
+      }
+
+      // Checklist item direct routes: /api/checklists/:id
+      const checklistMatch = /^\/api\/checklists\/([^/]+)$/.exec(pathname);
+      if (checklistMatch) {
+        const itemId = decodeURIComponent(checklistMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJsonBody<{
+            label?: string;
+            checked?: boolean;
+            position?: number;
+            client_mutation_id?: string;
+          }>(req);
+          sendJson(res, 200, { item: store.updateChecklistItem(itemId, body) });
+          return;
+        }
+        if (method === 'DELETE') {
+          sendJson(res, 200, store.deleteChecklistItem(itemId));
+          return;
+        }
+      }
+
+      sendJson(res, 404, { error: `Route not found: ${method} ${pathname}`, code: 'NOT_FOUND' });
+    } catch (err) {
+      if (err instanceof StoreError) {
+        sendJson(res, err.statusCode, { error: err.message, code: err.code });
+        return;
+      }
+      console.error('Unhandled request error:', err);
+      sendJson(res, 500, { error: 'Internal server error', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  return { server, sse };
+}
