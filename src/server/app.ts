@@ -11,6 +11,7 @@ import type {
   UpdateTaskInput,
 } from '../shared/types.ts';
 import { authenticateRequest, type AuthConfig } from './auth.ts';
+import type { AlertRouter } from './alerts.ts';
 import { SseHub } from './sse.ts';
 
 export interface AppOptions {
@@ -18,6 +19,7 @@ export interface AppOptions {
   auth?: AuthConfig;
   sse?: SseHub;
   staticDir?: string;
+  alerts?: AlertRouter;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -265,6 +267,9 @@ export function createApp(options: AppOptions): {
         if (method === 'POST' && sub === 'handoff') {
           const body = await readJsonBody<HandoffInput>(req);
           const task = store.handoffTask(ref, { ...body, actor: body.actor ?? auth.actor });
+          if (body.to === 'human' && options.alerts) {
+            void options.alerts.onWaitingOnHuman(task, body.reason);
+          }
           sendJson(res, 200, { task });
           return;
         }
@@ -280,6 +285,9 @@ export function createApp(options: AppOptions): {
             note: body.note,
             client_mutation_id: body.client_mutation_id,
           });
+          if (options.alerts) {
+            void options.alerts.onSubmittedForReview(task, body.note);
+          }
           sendJson(res, 200, { task });
           return;
         }

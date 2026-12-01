@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { openDatabase } from '../db/schema.ts';
 import { TaskStore } from '../db/store.ts';
+import { AlertRouter } from './alerts.ts';
 import { createApp } from './app.ts';
 import { ensureLocalTokenFile } from './auth.ts';
 import { SseHub } from './sse.ts';
@@ -19,6 +20,14 @@ const db = openDatabase(DB_PATH);
 const store = new TaskStore(db, { logsDir: LOGS_DIR });
 ensureLocalTokenFile(store, TOKEN_PATH);
 
+const alerts = new AlertRouter({
+  discordSignalBin: process.env.TASKMASTER_DISCORD_SIGNAL_BIN,
+  discordThread: process.env.TASKMASTER_DISCORD_THREAD ?? 'Taskmaster Alerts',
+  ntfyUrl: process.env.TASKMASTER_NTFY_URL,
+  ntfyToken: process.env.TASKMASTER_NTFY_TOKEN,
+  taskmasterPublicUrl: process.env.TASKMASTER_PUBLIC_URL,
+});
+
 const sse = new SseHub();
 sse.startKeepalive();
 
@@ -28,6 +37,7 @@ const STATIC_DIR =
 const { server } = createApp({
   store,
   sse,
+  alerts,
   staticDir: STATIC_DIR,
   auth: {
     allowedTailscaleUser: process.env.TASKMASTER_ALLOWED_TAILSCALE_USER,
@@ -38,9 +48,11 @@ const { server } = createApp({
 const sweepTimer = setInterval(() => {
   try {
     const expired = store.sweepExpiredLeases();
-    if (expired.length > 0) {
-      console.log(`Swept ${expired.length} expired agent lease(s)`);
+    for (const task of expired) {
+      console.log(`Swept expired agent lease on #${task.num}`);
+      void alerts.onLeaseExpired(task);
     }
+    void alerts.checkDueDeadlines(store);
   } catch (err) {
     console.error('Lease sweep error:', err);
   }
