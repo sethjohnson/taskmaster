@@ -206,8 +206,16 @@ export class SyncEngine {
 
       try {
         await this.flushOutbox();
-        if (forceFull || this.lastSeq === 0 || this.tasksMap.size === 0 || this.areas.length === 0) {
+        const uiVer = await idbGetMeta<string>('ui_version');
+        if (
+          forceFull ||
+          uiVer !== '1.1' ||
+          this.lastSeq === 0 ||
+          this.tasksMap.size === 0 ||
+          this.areas.length === 0
+        ) {
           await this.fullRefresh();
+          await idbSetMeta('ui_version', '1.1');
         } else {
           await this.pullDeltas();
         }

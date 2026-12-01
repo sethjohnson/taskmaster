@@ -164,6 +164,18 @@ export function MoreModal({
             type="button"
             className="btn"
             onClick={() => {
+              void navigator.serviceWorker
+                ?.getRegistration()
+                .then((r) => r?.update())
+                .finally(() => window.location.reload());
+            }}
+          >
+            Reload App
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
               onClose();
               onOpenSettings();
             }}
