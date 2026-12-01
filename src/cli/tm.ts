@@ -106,7 +106,8 @@ Commands:
   tm review <id-or-num> --proof '{"commit":"..."}' [--note "..."]
   tm done <id-or-num> [--proof '{"check":"ok"}'] [--actor name]
   tm wont-do <id-or-num> [--note "..."]
-  tm sync [--since 0]
+  tm sync [--since 0 | github]
+  tm verify gmail
   tm token create <label> [--actor name]`);
 }
 
@@ -294,8 +295,20 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'sync') {
+    if (pos[0] === 'github') {
+      const repos = asStringList(flags.repo);
+      const data = await api<unknown>('POST', '/api/sync/github', repos.length > 0 ? { repos } : {});
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
     const since = asString(flags.since) ?? '0';
     const data = await api<unknown>('GET', `/api/sync?since_seq=${encodeURIComponent(since)}`);
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+
+  if (cmd === 'verify' && pos[0] === 'gmail') {
+    const data = await api<unknown>('POST', '/api/verify/gmail', {});
     console.log(JSON.stringify(data, null, 2));
     return;
   }

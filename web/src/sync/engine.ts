@@ -571,6 +571,26 @@ export class SyncEngine {
       scopes: ['read', 'write'],
     });
   }
+
+  async syncGitHub(): Promise<{ created: number; updated: number; unchanged: number }> {
+    const res = await this.apiFetch<{ created: number; updated: number; unchanged: number }>(
+      'POST',
+      '/api/sync/github',
+      {},
+    );
+    await this.syncNow();
+    return res;
+  }
+
+  async verifyGmail(): Promise<{ checked_rules: number; matched: number }> {
+    const res = await this.apiFetch<{ checked_rules: number; matched: number }>(
+      'POST',
+      '/api/verify/gmail',
+      {},
+    );
+    await this.syncNow();
+    return res;
+  }
 }
 
 class AuthRequiredError extends Error {}

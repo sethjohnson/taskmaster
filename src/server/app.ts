@@ -1,6 +1,25 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import {
+  pushTaskStatusToGitHub,
+  syncGitHubRepos,
+  type GhRunner,
+} from '../adapters/github.ts';
+import {
+  createTemplate,
+  deleteTemplate,
+  instantiateTemplate,
+  listTemplates,
+} from '../adapters/templates.ts';
+import {
+  createVerificationRule,
+  deleteVerificationRule,
+  handleWebhookIngress,
+  listVerificationRules,
+  runGmailVerification,
+  type GmailSearchFn,
+} from '../adapters/verifier.ts';
 import { StoreError, type TaskStore } from '../db/store.ts';
 import type {
   ClaimTaskInput,
@@ -8,6 +27,8 @@ import type {
   CreateTaskInput,
   HandoffInput,
   ListFilter,
+  OwnerType,
+  TemplateItemSpec,
   UpdateTaskInput,
 } from '../shared/types.ts';
 import { authenticateRequest, type AuthConfig } from './auth.ts';
@@ -20,6 +41,9 @@ export interface AppOptions {
   sse?: SseHub;
   staticDir?: string;
   alerts?: AlertRouter;
+  githubRepos?: string[];
+  ghRunner?: GhRunner;
+  gmailSearch?: GmailSearchFn;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -84,7 +108,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(payload);
 }
 
-async function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promise<T> {
+async function readRawBody(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -95,7 +119,11 @@ async function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 1024 * 1024
     }
     chunks.push(buf);
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promise<T> {
+  const raw = (await readRawBody(req, maxBytes)).trim();
   if (!raw) return {} as T;
   try {
     return JSON.parse(raw) as T;
@@ -140,6 +168,28 @@ export function createApp(options: AppOptions): {
             return;
           }
         }
+      }
+
+      const webhookMatch = /^\/api\/webhooks\/([^/]+)$/.exec(pathname);
+      if (method === 'POST' && webhookMatch) {
+        const ruleId = decodeURIComponent(webhookMatch[1]);
+        const rawBody = await readRawBody(req);
+        const sigHeader =
+          (req.headers['x-taskmaster-signature'] as string | undefined) ??
+          (req.headers['x-hub-signature-256'] as string | undefined);
+        const eventIdHeader =
+          (req.headers['x-event-id'] as string | undefined) ??
+          (req.headers['x-github-delivery'] as string | undefined);
+        const callerAuth = authenticateRequest(req, store, authConfig);
+        const outcome = await handleWebhookIngress(store, ruleId, {
+          rawBody,
+          signatureHeader: sigHeader,
+          eventIdHeader,
+          authenticatedCaller: Boolean(callerAuth),
+          alerts: options.alerts,
+        });
+        sendJson(res, 200, outcome);
+        return;
       }
 
       const auth = authenticateRequest(req, store, authConfig);
@@ -224,6 +274,83 @@ export function createApp(options: AppOptions): {
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/sync/github') {
+        const body = await readJsonBody<{ repos?: string[] }>(req);
+        const repos = body.repos ?? options.githubRepos ?? ['octocat/tasks', 'octocat/app'];
+        const summary = await syncGitHubRepos(store, repos, options.ghRunner);
+        sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/verify/gmail') {
+        const summary = await runGmailVerification(store, {
+          search: options.gmailSearch,
+          alerts: options.alerts,
+        });
+        sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/verification-rules') {
+        const taskRef = url.searchParams.get('task_ref') ?? undefined;
+        sendJson(res, 200, { rules: listVerificationRules(store, taskRef) });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/verification-rules') {
+        const body = await readJsonBody<{
+          task_ref: string;
+          kind: 'webhook' | 'gmail' | 'github';
+          matcher: Record<string, unknown>;
+          action?: 'close' | 'review' | 'unblock';
+          secret?: string;
+        }>(req);
+        const rule = createVerificationRule(store, body);
+        sendJson(res, 201, { rule });
+        return;
+      }
+
+      const ruleMatch = /^\/api\/verification-rules\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && ruleMatch) {
+        sendJson(res, 200, deleteVerificationRule(store, decodeURIComponent(ruleMatch[1])));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/templates') {
+        sendJson(res, 200, { templates: listTemplates(store) });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/templates') {
+        const body = await readJsonBody<{
+          name: string;
+          area?: string;
+          owner_type?: OwnerType;
+          notes?: string;
+          items: TemplateItemSpec[];
+        }>(req);
+        sendJson(res, 201, { template: createTemplate(store, body) });
+        return;
+      }
+
+      const tplInstMatch = /^\/api\/templates\/([^/]+)\/instantiate$/.exec(pathname);
+      if (method === 'POST' && tplInstMatch) {
+        const body = await readJsonBody<{ anchor_date?: string; area_override?: string }>(req);
+        const tasks = instantiateTemplate(store, decodeURIComponent(tplInstMatch[1]), {
+          anchor_date: body.anchor_date,
+          area_override: body.area_override,
+          actor: auth.actor,
+        });
+        sendJson(res, 201, { tasks });
+        return;
+      }
+
+      const tplDeleteMatch = /^\/api\/templates\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && tplDeleteMatch) {
+        sendJson(res, 200, deleteTemplate(store, decodeURIComponent(tplDeleteMatch[1])));
+        return;
+      }
+
       // Task-scoped routes: /api/tasks/:ref/...
       const taskMatch = /^\/api\/tasks\/([^/]+)(?:\/(.*))?$/.exec(pathname);
       if (taskMatch) {
@@ -239,6 +366,11 @@ export function createApp(options: AppOptions): {
         if (method === 'PATCH' && sub === '') {
           const body = await readJsonBody<UpdateTaskInput>(req);
           const task = store.updateTask(ref, { ...body, actor: body.actor ?? auth.actor });
+          if (task.source_kind === 'github' && options.githubRepos !== undefined) {
+            void pushTaskStatusToGitHub(task, options.ghRunner).catch((e) =>
+              console.error('GitHub push failed:', e),
+            );
+          }
           sendJson(res, 200, { task });
           return;
         }
@@ -294,6 +426,11 @@ export function createApp(options: AppOptions): {
         if (method === 'POST' && sub === 'complete') {
           const body = await readJsonBody<CompleteTaskInput>(req);
           const result = store.completeTask(ref, { ...body, actor: body.actor ?? auth.actor });
+          if (result.task.source_kind === 'github' && options.githubRepos !== undefined) {
+            void pushTaskStatusToGitHub(result.task, options.ghRunner).catch((e) =>
+              console.error('GitHub close failed:', e),
+            );
+          }
           sendJson(res, 200, result);
           return;
         }

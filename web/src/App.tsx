@@ -6,6 +6,7 @@ import { CommandPalette, type PaletteAction } from './components/CommandPalette.
 import { SettingsModal } from './components/SettingsModal.tsx';
 import { TaskModal } from './components/TaskModal.tsx';
 import { TaskRow } from './components/TaskRow.tsx';
+import { TemplatesModal } from './components/TemplatesModal.tsx';
 import { SyncEngine, type EngineSnapshot } from './sync/engine.ts';
 
 type PrimaryViewKey = 'inbox' | 'today' | 'ready' | 'waiting' | 'errands';
@@ -37,6 +38,7 @@ export function App() {
   const [captureOpen, setCaptureOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
   const searchRef = useRef<HTMLInputElement>(null);
@@ -188,6 +190,8 @@ export function App() {
     { id: 'v-errands', label: 'Go to Errands & Lists', hint: 'G E', run: () => setView('errands') },
     { id: 'v-closed', label: 'Go to Completed / Closed', run: () => setView('closed') },
     { id: 'sync', label: 'Sync Now', run: () => void engine.syncNow() },
+    { id: 'sync-gh', label: 'Sync GitHub Issues', run: () => void engine.syncGitHub() },
+    { id: 'templates', label: 'Open Checklist Templates', run: () => setTemplatesOpen(true) },
     { id: 'settings', label: 'Open Sync & iPhone Setup', run: () => setSettingsOpen(true) },
   ];
 
@@ -270,6 +274,9 @@ export function App() {
         </nav>
 
         <div className="sidebar-footer">
+          <button type="button" className="btn btn-sm" onClick={() => setTemplatesOpen(true)}>
+            Templates
+          </button>
           <button type="button" className="btn btn-sm" onClick={() => setPaletteOpen(true)}>
             Command Palette (⌘K)
           </button>
@@ -293,6 +300,9 @@ export function App() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
+            <button type="button" className="btn btn-sm" onClick={() => setTemplatesOpen(true)}>
+              Templates
+            </button>
             <button type="button" className="btn btn-sm" onClick={() => setPaletteOpen(true)}>
               ⌘K
             </button>
@@ -532,6 +542,15 @@ export function App() {
         onSaveToken={(tok) => engine.setBearerToken(tok)}
         onCreateShortcutToken={(label) => engine.createShortcutToken(label)}
         onSyncNow={() => engine.syncNow()}
+        onSyncGitHub={() => engine.syncGitHub()}
+        onVerifyGmail={() => engine.verifyGmail()}
+      />
+
+      <TemplatesModal
+        open={templatesOpen}
+        bearerToken={snap.bearerToken}
+        onClose={() => setTemplatesOpen(false)}
+        onInstantiated={() => engine.syncNow()}
       />
     </div>
   );

@@ -192,6 +192,36 @@ export interface ListFilter {
   now?: string;
 }
 
+export interface TemplateItemSpec {
+  title: string;
+  checklist?: string[];
+  defer_offset_days?: number | null;
+  planned_offset_days?: number | null;
+  deadline_offset_days?: number | null;
+  owner_type?: OwnerType;
+}
+
+export interface TaskTemplate {
+  id: string;
+  name: string;
+  area: string;
+  owner_type: OwnerType;
+  notes: string;
+  items: TemplateItemSpec[];
+  created_at: string;
+}
+
+export interface VerificationRule {
+  id: string;
+  task_id: string;
+  kind: 'webhook' | 'gmail' | 'github';
+  matcher: Record<string, unknown>;
+  action: 'close' | 'review' | 'unblock';
+  has_secret: boolean;
+  enabled: boolean;
+  created_at: string;
+}
+
 export const TERMINAL_STATUSES: ReadonlySet<TaskStatus> = new Set(['done', 'wont_do']);
 export const ACTIVE_OPEN_STATUSES: ReadonlySet<TaskStatus> = new Set([
   'triage',

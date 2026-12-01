@@ -11,6 +11,8 @@ interface SettingsModalProps {
   onSaveToken: (token: string) => Promise<void>;
   onCreateShortcutToken: (label: string) => Promise<{ id: string; token: string }>;
   onSyncNow: () => Promise<void>;
+  onSyncGitHub: () => Promise<{ created: number; updated: number; unchanged: number }>;
+  onVerifyGmail: () => Promise<{ checked_rules: number; matched: number }>;
 }
 
 export function SettingsModal({
@@ -23,6 +25,8 @@ export function SettingsModal({
   onSaveToken,
   onCreateShortcutToken,
   onSyncNow,
+  onSyncGitHub,
+  onVerifyGmail,
 }: SettingsModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [tokenInput, setTokenInput] = useState(bearerToken);
@@ -70,9 +74,39 @@ export function SettingsModal({
           <div>
             <strong>Status:</strong> {syncStatus} · Seq #{lastSeq} · Queued offline: {outboxCount}
           </div>
-          <button type="button" className="btn btn-sm" onClick={() => void onSyncNow()}>
-            Sync Now
-          </button>
+          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-sm" onClick={() => void onSyncNow()}>
+              Sync Now
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={async () => {
+                try {
+                  const r = await onSyncGitHub();
+                  setStatusMsg(`GitHub synced: +${r.created} new, ${r.updated} updated.`);
+                } catch (err) {
+                  setStatusMsg(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            >
+              Sync GitHub
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={async () => {
+                try {
+                  const r = await onVerifyGmail();
+                  setStatusMsg(`Gmail checked ${r.checked_rules} rule(s), ${r.matched} matched.`);
+                } catch (err) {
+                  setStatusMsg(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            >
+              Verify Gmail
+            </button>
+          </div>
         </div>
 
         <div className="field">

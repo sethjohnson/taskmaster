@@ -1,5 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
+import { syncGitHubRepos } from '../adapters/github.ts';
+import { runGmailVerification } from '../adapters/verifier.ts';
 import { openDatabase } from '../db/schema.ts';
 import { TaskStore } from '../db/store.ts';
 import { AlertRouter } from './alerts.ts';
@@ -34,16 +36,37 @@ sse.startKeepalive();
 const STATIC_DIR =
   process.env.TASKMASTER_STATIC_DIR ?? path.resolve(import.meta.dirname, '../../dist/web');
 
+const GITHUB_REPOS = (process.env.TASKMASTER_GITHUB_REPOS ?? 'octocat/tasks,octocat/app')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const SYNC_INTERVAL_MS = Number.parseInt(process.env.TASKMASTER_ADAPTER_MS ?? '300000', 10);
+
 const { server } = createApp({
   store,
   sse,
   alerts,
   staticDir: STATIC_DIR,
+  githubRepos: GITHUB_REPOS,
   auth: {
     allowedTailscaleUser: process.env.TASKMASTER_ALLOWED_TAILSCALE_USER,
     staticToken: process.env.TASKMASTER_TOKEN,
   },
 });
+
+const adapterTimer = setInterval(() => {
+  void (async () => {
+    try {
+      if (GITHUB_REPOS.length > 0) {
+        await syncGitHubRepos(store, GITHUB_REPOS);
+      }
+      await runGmailVerification(store, { alerts });
+    } catch (err) {
+      console.error('Background adapter sync error:', err);
+    }
+  })();
+}, SYNC_INTERVAL_MS);
+adapterTimer.unref();
 
 const sweepTimer = setInterval(() => {
   try {
@@ -66,6 +89,7 @@ server.listen(PORT, HOST, () => {
 function shutdown(signal: string): void {
   console.log(`Shutting down on ${signal}`);
   clearInterval(sweepTimer);
+  clearInterval(adapterTimer);
   sse.stop();
   server.close(() => {
     db.close();

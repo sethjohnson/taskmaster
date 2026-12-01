@@ -2,7 +2,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
+
+const MIGRATION_V2 = `
+CREATE TABLE IF NOT EXISTS templates (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  area TEXT NOT NULL DEFAULT 'inbox',
+  owner_type TEXT NOT NULL DEFAULT 'human',
+  notes TEXT NOT NULL DEFAULT '',
+  items_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+`;
 
 const MIGRATION_V1 = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -156,9 +168,16 @@ export function migrateDatabase(db: DatabaseSync): void {
     | { value: string }
     | undefined;
   if (!row) {
+    db.exec(MIGRATION_V2);
     db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(
       String(SCHEMA_VERSION),
     );
     db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('next_task_num', '1')").run();
+    return;
+  }
+  const currentVersion = Number.parseInt(row.value, 10);
+  if (currentVersion < 2) {
+    db.exec(MIGRATION_V2);
+    db.prepare("UPDATE meta SET value = '2' WHERE key = 'schema_version'").run();
   }
 }
