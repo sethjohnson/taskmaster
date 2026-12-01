@@ -189,10 +189,17 @@ body {
   gap: 0.6rem;
   min-block-size: 52px;
   padding: 0.6rem 1.25rem;
-  padding-block-start: calc(0.6rem + env(safe-area-inset-top));
+  padding-block-start: calc(0.6rem + var(--pwa-top-edge-clearance, env(safe-area-inset-top)));
   background: color-mix(in srgb, var(--bg) 90%, transparent);
   backdrop-filter: blur(12px);
   border-block-end: 1px solid var(--border);
+}
+
+@media (display-mode: standalone) {
+  .topbar {
+    background: var(--bg);
+    backdrop-filter: none;
+  }
 }
 
 .topbar-title {
@@ -1173,7 +1180,7 @@ dialog::backdrop {
   }
 
   .email-dialog-top {
-    padding-block-start: calc(0.75rem + env(safe-area-inset-top));
+    padding-block-start: calc(0.75rem + var(--pwa-top-edge-clearance, env(safe-area-inset-top)));
     padding-inline: 0.8rem;
   }
 
