@@ -12,6 +12,7 @@ interface GmailMeta {
 
 interface GmailDetail extends GmailMeta {
   body_text: string;
+  body_html: string | null;
   extracted_links: Array<{ label: string; url: string }>;
 }
 
@@ -32,6 +33,7 @@ export function EmailReaderModal({ link, bearerToken, onClose }: EmailReaderModa
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<GmailPreviewPayload | null>(null);
+  const [viewMode, setViewMode] = useState<'html' | 'text'>('html');
 
   async function loadPreview(url: string, messageId?: string) {
     setLoading(true);
@@ -47,7 +49,9 @@ export function EmailReaderModal({ link, bearerToken, onClose }: EmailReaderModa
         const parsed = text ? (JSON.parse(text) as { error?: string }) : {};
         throw new Error(parsed.error ?? `HTTP ${res.status}`);
       }
-      setPreview(JSON.parse(text) as GmailPreviewPayload);
+      const data = JSON.parse(text) as GmailPreviewPayload;
+      setPreview(data);
+      setViewMode(data.active?.body_html ? 'html' : 'text');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -91,15 +95,15 @@ export function EmailReaderModal({ link, bearerToken, onClose }: EmailReaderModa
           <h1 id="email-reader-title" className="dialog-title">
             {link.label || 'Email Preview'}
           </h1>
-          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: '0.4rem', flexShrink: 0 }}>
             <a
               href={link.url}
               target="_blank"
               rel="noreferrer"
               className="btn btn-sm"
-              style={{ textDecoration: 'none' }}
+              style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}
             >
-              Open in Gmail Web
+              Gmail Web
             </a>
             <button type="button" className="btn btn-sm" onClick={onClose}>
               Close
@@ -139,34 +143,67 @@ export function EmailReaderModal({ link, bearerToken, onClose }: EmailReaderModa
               {active.date && <div className="email-meta-line">Date: {active.date}</div>}
             </div>
 
-            {active.extracted_links.length > 0 && (
-              <div>
-                <div className="section-header">
-                  <h2 className="section-title">Links Inside Email ({active.extracted_links.length})</h2>
-                </div>
-                <div className="link-pills">
-                  {active.extracted_links.map((el, idx) => (
-                    <a
-                      key={`${el.url}-${idx}`}
-                      href={el.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="link-pill"
-                    >
-                      {el.label}
-                    </a>
-                  ))}
+            {active.body_html && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                <div className="segmented" role="group" aria-label="Email format">
+                  <button
+                    type="button"
+                    className={`seg-btn${viewMode === 'html' ? ' active' : ''}`}
+                    onClick={() => setViewMode('html')}
+                  >
+                    Rendered
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn${viewMode === 'text' ? ' active' : ''}`}
+                    onClick={() => setViewMode('text')}
+                  >
+                    Plain Text
+                  </button>
                 </div>
               </div>
             )}
 
-            <pre className="email-body">{active.body_text || active.snippet || '(empty message body)'}</pre>
+            {viewMode === 'html' && active.body_html ? (
+              <iframe
+                className="email-html-frame"
+                sandbox="allow-popups allow-popups-to-escape-sandbox"
+                srcDoc={active.body_html}
+                title={active.subject}
+              />
+            ) : (
+              <>
+                {active.extracted_links.length > 0 && (
+                  <div>
+                    <div className="section-header">
+                      <h2 className="section-title">
+                        Links Inside Email ({active.extracted_links.length})
+                      </h2>
+                    </div>
+                    <div className="link-pills">
+                      {active.extracted_links.map((el, idx) => (
+                        <a
+                          key={`${el.url}-${idx}`}
+                          href={el.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="link-pill"
+                        >
+                          {el.label}
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <pre className="email-body">{active.body_text || active.snippet || '(empty message body)'}</pre>
+              </>
+            )}
           </>
         )}
 
         {!loading && !error && preview && !active && (
           <div className="empty-state">
-            No matching message found for query <code>{preview.query}</code>. Use Open in Gmail Web above.
+            No matching message found for query <code>{preview.query}</code>. Use Gmail Web above.
           </div>
         )}
       </div>

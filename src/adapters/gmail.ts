@@ -17,6 +17,7 @@ export interface GmailExtractedLink {
 
 export interface GmailPreviewDetail extends GmailPreviewMessageMeta {
   body_text: string;
+  body_html: string | null;
   extracted_links: GmailExtractedLink[];
 }
 
@@ -64,6 +65,46 @@ export function parseGmailUrlToQuery(urlOrQuery: string): string {
   return trimmed;
 }
 
+function looksLikeHtml(text: string): boolean {
+  return /^\s*(?:<!doctype\b|<html\b|<head\b|<body\b|<table\b|<div\b)/i.test(text);
+}
+
+export function htmlToCleanText(html: string): string {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<!DOCTYPE[^>]*>/gi, ' ')
+    .replace(/<head[\s\S]*?<\/head>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|tr|li|h[1-6]|blockquote|section|article|header|footer)>/gi, '\n')
+    .replace(/<\/(td|th)>/gi, ' | ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function sanitizeEmailHtml(rawHtml: string): string {
+  const stripped = rawHtml
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  const baseTag = '<base target="_blank" rel="noreferrer">';
+  if (/<head[^>]*>/i.test(stripped)) {
+    return stripped.replace(/<head([^>]*)>/i, `<head$1>${baseTag}`);
+  }
+  return `${baseTag}${stripped}`;
+}
+
 export function extractLinksFromMessage(bodyText: string, bodyHtml?: string): GmailExtractedLink[] {
   const seen = new Set<string>();
   const links: GmailExtractedLink[] = [];
@@ -73,7 +114,9 @@ export function extractLinksFromMessage(bodyText: string, bodyHtml?: string): Gm
     if (!cleanUrl.startsWith('https://') && !cleanUrl.startsWith('http://')) return;
     if (seen.has(cleanUrl)) return;
     if (/\.(png|jpg|jpeg|gif|webp|svg)(\?|$)/i.test(cleanUrl)) return;
+    if (/w3\.org\/TR\/xhtml/i.test(cleanUrl)) return;
     seen.add(cleanUrl);
+
     let label = (rawLabel ?? '').replace(/\s+/g, ' ').trim();
     if (!label || label.startsWith('http')) {
       try {
@@ -86,17 +129,24 @@ export function extractLinksFromMessage(bodyText: string, bodyHtml?: string): Gm
   };
 
   if (bodyHtml) {
+    const bodyOnly = bodyHtml.replace(/<head[\s\S]*?<\/head>/gi, ' ');
     const anchorRegex = /<a\b[^>]*href\s*=\s*["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
     let m: RegExpExecArray | null;
-    while ((m = anchorRegex.exec(bodyHtml)) !== null && links.length < 15) {
-      const textOnly = m[2].replace(/<[^>]+>/g, ' ').trim();
+    while ((m = anchorRegex.exec(bodyOnly)) !== null && links.length < 15) {
+      let textOnly = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!textOnly) {
+        const altMatch = /\balt\s*=\s*["']([^"']+)["']/i.exec(m[2]);
+        if (altMatch?.[1]) textOnly = altMatch[1].trim();
+      }
       addLink(m[1], textOnly);
     }
+    if (links.length > 0) return links;
   }
 
+  const cleanSource = looksLikeHtml(bodyText) ? htmlToCleanText(bodyText) : bodyText;
   const plainUrlRegex = /https?:\/\/[^\s<>"{}|\\^`[\]]+/gi;
   let pm: RegExpExecArray | null;
-  while ((pm = plainUrlRegex.exec(bodyText)) !== null && links.length < 15) {
+  while ((pm = plainUrlRegex.exec(cleanSource)) !== null && links.length < 15) {
     addLink(pm[0]);
   }
 
@@ -135,11 +185,16 @@ export async function fetchGmailPreview(
 
   const full = await gmail.getMessage({
     message_id: targetId,
-    max_chars: 15000,
+    max_chars: 100000,
     include_html: true,
   });
 
-  const extracted_links = extractLinksFromMessage(full.body_text ?? '', full.body_html);
+  const rawHtml = full.body_html ?? (looksLikeHtml(full.body_text ?? '') ? full.body_text : undefined);
+  const cleanText = looksLikeHtml(full.body_text ?? '')
+    ? htmlToCleanText(full.body_text ?? '')
+    : (full.body_text ?? '').trim() || (rawHtml ? htmlToCleanText(rawHtml) : '');
+
+  const extracted_links = extractLinksFromMessage(cleanText, rawHtml);
   const active: GmailPreviewDetail = {
     id: full.id,
     thread_id: full.thread_id,
@@ -147,7 +202,8 @@ export async function fetchGmailPreview(
     from: full.from,
     subject: full.subject,
     snippet: full.snippet,
-    body_text: full.body_text ?? '',
+    body_text: cleanText.slice(0, 20000),
+    body_html: rawHtml ? sanitizeEmailHtml(rawHtml) : null,
     extracted_links,
   };
 

@@ -22,9 +22,47 @@ test('extractLinksFromMessage pulls non-image action links from HTML and text', 
   const html =
     '<p>Fix card: <a href="https://www.chewy.com/autoship/fix?t=1">Update Payment</a></p><img src="https://track.example.com/pixel.png">';
   const links = extractLinksFromMessage('Fallback https://chewy.com/help', html);
-  assert.equal(links.length, 2);
+  assert.equal(links.length, 1);
   assert.equal(links[0].label, 'Update Payment');
   assert.equal(links[0].url, 'https://www.chewy.com/autoship/fix?t=1');
+});
+
+test('fetchGmailPreview strips raw HTML placed inside text/plain and sanitizes body_html', async () => {
+  const fakeGmail = {
+    searchMessages: async () => ({
+      messages: [
+        {
+          id: 'm2',
+          thread_id: 't2',
+          date: 'Sat, 21 Nov 2026 07:08:39 +0000',
+          from: 'Chewy <service@chewy.com>',
+          subject: 'Update Autoship',
+          snippet: 'Payment alert',
+        },
+      ],
+    }),
+    getMessage: async () => ({
+      id: 'm2',
+      thread_id: 't2',
+      date: 'Sat, 21 Nov 2026 07:08:39 +0000',
+      from: 'Chewy <service@chewy.com>',
+      subject: 'Update Autoship',
+      snippet: 'Payment alert',
+      body_text:
+        '<!DOCTYPE html><html><head><title>Chewy</title></head><body><p>Please update card.</p><a href="https://chewy.com/fix">Update Card</a></body></html>',
+      body_html:
+        '<html><head><script>alert(1)</script></head><body onclick="evil()"><p>Please update card.</p><a href="https://chewy.com/fix">Update Card</a></body></html>',
+    }),
+  };
+
+  const res = await fetchGmailPreview({ query: 'from:chewy.com' }, fakeGmail);
+  assert.ok(res.active);
+  assert.doesNotMatch(res.active.body_text, /<!DOCTYPE|<html/i);
+  assert.match(res.active.body_text, /Please update card/);
+  assert.ok(res.active.body_html);
+  assert.doesNotMatch(res.active.body_html, /<script|onclick/i);
+  assert.match(res.active.body_html, /<base target="_blank"/);
+  assert.equal(res.active.extracted_links[0].label, 'Update Card');
 });
 
 test('GET /api/gmail/preview fetches message body and extracted links with auth', async () => {

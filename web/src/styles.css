@@ -737,6 +737,15 @@ body {
   overflow: auto;
 }
 
+.email-html-frame {
+  display: block;
+  inline-size: 100%;
+  block-size: min(56dvb, 520px);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #ffffff;
+}
+
 /* Native top-layer modal dialogs (modern-web-guidance compliant) */
 dialog {
   margin: auto;
