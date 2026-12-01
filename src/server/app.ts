@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import {
-  pushTaskStatusToGitHub,
+  processExtPushQueue,
   syncGitHubRepos,
   type GhRunner,
 } from '../adapters/github.ts';
@@ -160,6 +160,7 @@ export function createApp(options: AppOptions): {
           ok: true,
           latest_seq: store.getLatestSeq(),
           sse_clients: sse.clientCount,
+          ext_push: store.getExtPushStatus(),
         });
         return;
       }
@@ -217,17 +218,51 @@ export function createApp(options: AppOptions): {
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/areas') {
+        const includeArchived = url.searchParams.get('include_archived') === 'true';
+        sendJson(res, 200, { areas: store.listAreas(includeArchived) });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/areas') {
+        const body = await readJsonBody<{
+          key: string;
+          label: string;
+          kind: 'life' | 'work';
+          color?: string | null;
+          sort?: number;
+          archived?: boolean;
+        }>(req);
+        const area = store.upsertArea(body);
+        sendJson(res, 201, { area });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/sync/status') {
+        sendJson(res, 200, {
+          latest_seq: store.getLatestSeq(),
+          ext_push: store.getExtPushStatus(),
+        });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/tasks') {
         const filter: ListFilter = {
           view: (url.searchParams.get('view') as ListFilter['view']) ?? undefined,
           area: url.searchParams.get('area') ?? undefined,
+          component: url.searchParams.get('component') ?? undefined,
           status: (url.searchParams.get('status') as ListFilter['status']) ?? undefined,
           owner_type: (url.searchParams.get('owner_type') as ListFilter['owner_type']) ?? undefined,
           source_kind: (url.searchParams.get('source_kind') as ListFilter['source_kind']) ?? undefined,
           assignee: url.searchParams.get('assignee') ?? undefined,
           now: url.searchParams.get('now') ?? undefined,
         };
-        sendJson(res, 200, { tasks: store.listTasks(filter), latest_seq: store.getLatestSeq() });
+        sendJson(res, 200, {
+          tasks: store.listTasks(filter),
+          areas: store.listAreas(),
+          ext_push: store.getExtPushStatus(),
+          latest_seq: store.getLatestSeq(),
+        });
         return;
       }
 
@@ -303,8 +338,9 @@ export function createApp(options: AppOptions): {
       if (method === 'POST' && pathname === '/api/sync/github') {
         const body = await readJsonBody<{ repos?: string[] }>(req);
         const repos = body.repos ?? options.githubRepos ?? ['octocat/tasks', 'octocat/app'];
+        const pushed = await processExtPushQueue(store, options.ghRunner);
         const summary = await syncGitHubRepos(store, repos, options.ghRunner);
-        sendJson(res, 200, summary);
+        sendJson(res, 200, { ...summary, pushed });
         return;
       }
 
@@ -406,8 +442,8 @@ export function createApp(options: AppOptions): {
           const body = await readJsonBody<UpdateTaskInput>(req);
           const task = store.updateTask(ref, { ...body, actor: body.actor ?? auth.actor });
           if (task.source_kind === 'github' && options.githubRepos !== undefined) {
-            void pushTaskStatusToGitHub(task, options.ghRunner).catch((e) =>
-              console.error('GitHub push failed:', e),
+            void processExtPushQueue(store, options.ghRunner).catch((e) =>
+              console.error('GitHub push queue failed:', e),
             );
           }
           sendJson(res, 200, { task });
@@ -466,11 +502,27 @@ export function createApp(options: AppOptions): {
           const body = await readJsonBody<CompleteTaskInput>(req);
           const result = store.completeTask(ref, { ...body, actor: body.actor ?? auth.actor });
           if (result.task.source_kind === 'github' && options.githubRepos !== undefined) {
-            void pushTaskStatusToGitHub(result.task, options.ghRunner).catch((e) =>
-              console.error('GitHub close failed:', e),
+            void processExtPushQueue(store, options.ghRunner).catch((e) =>
+              console.error('GitHub close queue failed:', e),
             );
           }
           sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'POST' && sub === 'reopen') {
+          const body = await readJsonBody<{ client_mutation_id?: string; status?: 'ready' | 'triage' }>(req);
+          const task = store.updateTask(ref, {
+            status: body.status ?? 'ready',
+            client_mutation_id: body.client_mutation_id,
+            actor: auth.actor,
+            reason: 'Reopened',
+          });
+          if (task.source_kind === 'github' && options.githubRepos !== undefined) {
+            void processExtPushQueue(store, options.ghRunner).catch((e) =>
+              console.error('GitHub reopen queue failed:', e),
+            );
+          }
+          sendJson(res, 200, { task });
           return;
         }
         if (method === 'POST' && sub === 'checklists') {

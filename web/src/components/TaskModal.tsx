@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
+  AreaRecord,
   ChecklistItem,
   DaySlot,
   OwnerType,
@@ -11,10 +12,12 @@ import type {
 
 interface TaskModalProps {
   task: TaskView | null;
+  areas: AreaRecord[];
   onClose: () => void;
   onOpenEmail: (link: TaskLink) => void;
   onSave: (taskId: string, patch: UpdateTaskInput) => Promise<void>;
   onComplete: (taskId: string, status: 'done' | 'wont_do') => Promise<void>;
+  onReopen: (taskId: string) => Promise<void>;
   onHandoff: (taskId: string, to: 'human' | 'agent', reason: string) => Promise<void>;
   onToggleChecklist: (taskId: string, item: ChecklistItem) => Promise<void>;
   onAddChecklist: (taskId: string, label: string) => Promise<void>;
@@ -22,10 +25,12 @@ interface TaskModalProps {
 
 export function TaskModal({
   task,
+  areas,
   onClose,
   onOpenEmail,
   onSave,
   onComplete,
+  onReopen,
   onHandoff,
   onToggleChecklist,
   onAddChecklist,
@@ -34,6 +39,9 @@ export function TaskModal({
   const [title, setTitle] = useState('');
   const [notes, setNotes] = useState('');
   const [area, setArea] = useState('');
+  const [component, setComponent] = useState('');
+  const [tagsText, setTagsText] = useState('');
+  const [isList, setIsList] = useState(false);
   const [status, setStatus] = useState<TaskStatus>('ready');
   const [ownerType, setOwnerType] = useState<OwnerType>('human');
   const [deferAt, setDeferAt] = useState('');
@@ -51,7 +59,10 @@ export function TaskModal({
     if (task) {
       setTitle(task.title);
       setNotes(task.notes);
-      setArea(task.area);
+      setArea(task.area ?? '');
+      setComponent(task.component ?? '');
+      setTagsText(task.tags.join(', '));
+      setIsList(task.is_list);
       setStatus(task.status);
       setOwnerType(task.owner_type);
       setDeferAt(task.defer_at ? task.defer_at.slice(0, 10) : '');
@@ -85,10 +96,17 @@ export function TaskModal({
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
     if (!task) return;
+    const tags = tagsText
+      .split(',')
+      .map((s) => s.trim().toLowerCase().replace(/^#/, ''))
+      .filter(Boolean);
     await onSave(task.id, {
       title: title.trim() || task.title,
       notes,
-      area: area.trim() || 'inbox',
+      area: area.trim() || null,
+      component: component.trim() || null,
+      tags,
+      is_list: isList,
       status,
       owner_type: ownerType,
       defer_at: deferAt || null,
@@ -127,7 +145,32 @@ export function TaskModal({
         <div className="field-grid">
           <div className="field">
             <label htmlFor="det-area">Area</label>
-            <input id="det-area" value={area} onChange={(e) => setArea(e.target.value)} />
+            <select id="det-area" value={area} onChange={(e) => setArea(e.target.value)}>
+              <option value="">(Unassigned)</option>
+              {areas.map((a) => (
+                <option key={a.key} value={a.key}>
+                  {a.label} ({a.kind})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="det-comp">Component</label>
+            <input
+              id="det-comp"
+              placeholder="geometry, ui..."
+              value={component}
+              onChange={(e) => setComponent(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="det-tags">Tags (comma-separated)</label>
+            <input
+              id="det-tags"
+              placeholder="phone, urgent"
+              value={tagsText}
+              onChange={(e) => setTagsText(e.target.value)}
+            />
           </div>
           <div className="field">
             <label htmlFor="det-status">Status</label>
@@ -221,6 +264,11 @@ export function TaskModal({
             onChange={(e) => setDoneWhen(e.target.value)}
           />
         </div>
+
+        <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.86rem' }}>
+          <input type="checkbox" checked={isList} onChange={(e) => setIsList(e.target.checked)} />
+          Show in Errands &amp; Lists view
+        </label>
 
         {task.links.length > 0 && (
           <div className="link-pills">
@@ -328,26 +376,41 @@ export function TaskModal({
 
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', gap: '0.4rem' }}>
-            <button
-              type="button"
-              className="btn"
-              onClick={async () => {
-                await onComplete(task.id, 'done');
-                onClose();
-              }}
-            >
-              Mark Done
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={async () => {
-                await onComplete(task.id, 'wont_do');
-                onClose();
-              }}
-            >
-              Won't Do
-            </button>
+            {task.status === 'done' || task.status === 'wont_do' ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  await onReopen(task.id);
+                  onClose();
+                }}
+              >
+                Reopen
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    await onComplete(task.id, 'done');
+                    onClose();
+                  }}
+                >
+                  Mark Done
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={async () => {
+                    await onComplete(task.id, 'wont_do');
+                    onClose();
+                  }}
+                >
+                  Skip
+                </button>
+              </>
+            )}
           </div>
           <button type="submit" className="btn btn-primary">
             Save Changes

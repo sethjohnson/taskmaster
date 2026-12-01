@@ -2,19 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 2;
-
-const MIGRATION_V2 = `
-CREATE TABLE IF NOT EXISTS templates (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  area TEXT NOT NULL DEFAULT 'inbox',
-  owner_type TEXT NOT NULL DEFAULT 'human',
-  notes TEXT NOT NULL DEFAULT '',
-  items_json TEXT NOT NULL DEFAULT '[]',
-  created_at TEXT NOT NULL
-);
-`;
+export const SCHEMA_VERSION = 3;
 
 const MIGRATION_V1 = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -30,7 +18,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   parent_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
   title TEXT NOT NULL,
   notes TEXT NOT NULL DEFAULT '',
-  area TEXT NOT NULL DEFAULT 'inbox',
+  area TEXT NOT NULL DEFAULT '',
   tags_json TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'triage',
   owner_type TEXT NOT NULL DEFAULT 'human',
@@ -149,6 +137,96 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
 );
 `;
 
+const MIGRATION_V2 = `
+CREATE TABLE IF NOT EXISTS templates (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  area TEXT NOT NULL DEFAULT '',
+  owner_type TEXT NOT NULL DEFAULT 'human',
+  notes TEXT NOT NULL DEFAULT '',
+  items_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+`;
+
+const MIGRATION_V3 = `
+CREATE TABLE IF NOT EXISTS areas (
+  key TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('life', 'work')),
+  color TEXT,
+  sort INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS ext_push_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  op TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  last_error TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ext_push_task ON ext_push_queue(task_id, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS github_sync_cursor (
+  repo TEXT PRIMARY KEY,
+  last_synced_at TEXT NOT NULL
+);
+`;
+
+const DEFAULT_AREAS: Array<[string, string, 'life' | 'work', number]> = [
+  ['move', 'Move', 'life', 10],
+  ['admin', 'Admin', 'life', 20],
+  ['errands', 'Errands', 'life', 30],
+  ['house', 'House', 'life', 40],
+  ['travel', 'Travel', 'life', 50],
+  ['health', 'Health', 'life', 60],
+  ['dev', 'Dev', 'work', 70],
+  ['openacp', 'OpenACP', 'work', 80],
+  ['servers', 'Servers', 'work', 90],
+  ['projects', 'Projects', 'work', 100],
+];
+
+function ensureTaskColumn(db: DatabaseSync, column: string, definition: string): void {
+  const cols = db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+function applyV3Migration(db: DatabaseSync): void {
+  db.exec(MIGRATION_V3);
+  ensureTaskColumn(db, 'component', 'TEXT');
+  ensureTaskColumn(db, 'is_list', 'INTEGER NOT NULL DEFAULT 0');
+  ensureTaskColumn(db, 'ext_updated_at', 'TEXT');
+  ensureTaskColumn(db, 'ext_snapshot_json', 'TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_area_component ON tasks(area, component)');
+
+  const insertArea = db.prepare(
+    'INSERT OR IGNORE INTO areas (key, label, kind, sort) VALUES (?, ?, ?, ?)',
+  );
+  for (const [key, label, kind, sort] of DEFAULT_AREAS) {
+    insertArea.run(key, label, kind, sort);
+  }
+
+  // Normalize inbox pseudo-area to unassigned ('')
+  db.exec("UPDATE tasks SET area = '' WHERE area = 'inbox'");
+  // Normalize shopping -> errands with explicit list flag
+  db.exec("UPDATE tasks SET is_list = 1 WHERE area IN ('errands', 'shopping')");
+  db.exec("UPDATE tasks SET area = 'errands' WHERE area = 'shopping'");
+  // Move repo component sub-areas out of top-level areas into component column
+  db.exec(
+    "UPDATE tasks SET component = area, area = 'projects' WHERE external_ref LIKE 'octocat/app#%' AND area != 'projects' AND area != ''",
+  );
+  db.exec(
+    "UPDATE tasks SET area = 'projects' WHERE external_ref LIKE 'octocat/app#%' AND (area = '' OR area IS NULL)",
+  );
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
@@ -169,6 +247,7 @@ export function migrateDatabase(db: DatabaseSync): void {
     | undefined;
   if (!row) {
     db.exec(MIGRATION_V2);
+    applyV3Migration(db);
     db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(
       String(SCHEMA_VERSION),
     );
@@ -178,6 +257,14 @@ export function migrateDatabase(db: DatabaseSync): void {
   const currentVersion = Number.parseInt(row.value, 10);
   if (currentVersion < 2) {
     db.exec(MIGRATION_V2);
-    db.prepare("UPDATE meta SET value = '2' WHERE key = 'schema_version'").run();
+  }
+  if (currentVersion < 3) {
+    applyV3Migration(db);
+  }
+  if (currentVersion < SCHEMA_VERSION) {
+    db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(
+      String(SCHEMA_VERSION),
+      'schema_version',
+    );
   }
 }

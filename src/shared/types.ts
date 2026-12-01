@@ -15,6 +15,16 @@ export type OwnerType = 'human' | 'agent' | 'shared';
 export type DaySlot = 'day' | 'evening';
 export type RecurrenceMode = 'after_completion' | 'on_schedule';
 export type TaskSize = 's' | 'm' | 'l';
+export type AreaKind = 'life' | 'work';
+
+export interface AreaRecord {
+  key: string;
+  label: string;
+  kind: AreaKind;
+  color: string | null;
+  sort: number;
+  archived: boolean;
+}
 
 export interface TaskLink {
   label: string;
@@ -57,11 +67,15 @@ export interface TaskRecord {
   num: number;
   source_kind: SourceKind;
   external_ref: string | null;
+  ext_updated_at: string | null;
+  ext_snapshot_json: string | null;
   parent_id: string | null;
   title: string;
   notes: string;
-  area: string;
+  area: string | null;
+  component: string | null;
   tags: string[];
+  is_list: boolean;
   status: TaskStatus;
   owner_type: OwnerType;
   assignee: string | null;
@@ -95,11 +109,15 @@ export interface CreateTaskInput {
   client_mutation_id?: string;
   source_kind?: SourceKind;
   external_ref?: string | null;
+  ext_updated_at?: string | null;
+  ext_snapshot_json?: string | null;
   parent_id?: string | null;
   title: string;
   notes?: string;
-  area?: string;
+  area?: string | null;
+  component?: string | null;
   tags?: string[];
+  is_list?: boolean;
   status?: TaskStatus;
   owner_type?: OwnerType;
   assignee?: string | null;
@@ -122,8 +140,10 @@ export interface UpdateTaskInput {
   client_mutation_id?: string;
   title?: string;
   notes?: string;
-  area?: string;
+  area?: string | null;
+  component?: string | null;
   tags?: string[];
+  is_list?: boolean;
   status?: TaskStatus;
   owner_type?: OwnerType;
   assignee?: string | null;
@@ -138,6 +158,8 @@ export interface UpdateTaskInput {
   recurrence_mode?: RecurrenceMode | null;
   done_when?: string | null;
   links?: TaskLink[];
+  ext_updated_at?: string | null;
+  ext_snapshot_json?: string | null;
   actor?: string;
   reason?: string;
 }
@@ -163,6 +185,7 @@ export interface HandoffInput {
 export interface CompleteTaskInput {
   client_mutation_id?: string;
   status?: 'done' | 'wont_do';
+  close_reason?: 'completed' | 'not_planned' | 'duplicate';
   actor?: string;
   proof?: Record<string, unknown> | null;
   note?: string;
@@ -183,8 +206,9 @@ export interface SyncResponse {
 }
 
 export interface ListFilter {
-  view?: 'inbox' | 'today' | 'ready' | 'waiting' | 'review' | 'all' | 'closed';
+  view?: 'inbox' | 'today' | 'ready' | 'waiting' | 'review' | 'errands' | 'all' | 'closed';
   area?: string;
+  component?: string;
   status?: TaskStatus;
   owner_type?: OwnerType;
   source_kind?: SourceKind;
@@ -219,6 +243,17 @@ export interface VerificationRule {
   action: 'close' | 'review' | 'unblock';
   has_secret: boolean;
   enabled: boolean;
+  created_at: string;
+}
+
+export interface ExtPushQueueItem {
+  id: number;
+  task_id: string;
+  op: 'close' | 'reopen' | 'sync_labels';
+  payload: Record<string, unknown>;
+  attempts: number;
+  next_attempt_at: string;
+  last_error: string | null;
   created_at: string;
 }
 

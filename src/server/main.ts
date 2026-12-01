@@ -1,6 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
-import { syncGitHubRepos } from '../adapters/github.ts';
+import { processExtPushQueue, syncGitHubRepos } from '../adapters/github.ts';
 import { runGmailVerification } from '../adapters/verifier.ts';
 import { openDatabase } from '../db/schema.ts';
 import { TaskStore } from '../db/store.ts';
@@ -58,6 +58,7 @@ const { server } = createApp({
 const adapterTimer = setInterval(() => {
   void (async () => {
     try {
+      await processExtPushQueue(store);
       if (GITHUB_REPOS.length > 0) {
         await syncGitHubRepos(store, GITHUB_REPOS);
       }

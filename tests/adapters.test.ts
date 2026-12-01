@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { pushTaskStatusToGitHub, syncGitHubRepos } from '../src/adapters/github.ts';
+import { processExtPushQueue, syncGitHubRepos } from '../src/adapters/github.ts';
 import { createTemplate, instantiateTemplate } from '../src/adapters/templates.ts';
 import {
   createVerificationRule,
@@ -69,9 +69,9 @@ test('GitHub sync mirrors issues with area/state mapping and pushes closes back'
     assert.equal(tasks[0].status, 'deferred');
     assert.equal(tasks[0].external_ref, 'octocat/tasks#11');
 
-    const { task: closed } = store.completeTask(tasks[0].id, { status: 'done' });
-    const pushed = await pushTaskStatusToGitHub(closed, fakeRunner);
-    assert.equal(pushed, true);
+    store.completeTask(tasks[0].id, { status: 'done' });
+    const pushed = await processExtPushQueue(store, fakeRunner);
+    assert.equal(pushed.processed, 1);
     assert.ok(ghCalls.some((c) => c[0] === 'issue' && c[1] === 'close' && c[2] === '11'));
   } finally {
     cleanup();

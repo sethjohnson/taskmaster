@@ -1,5 +1,7 @@
 import { isTaskAvailable, isTaskOverdue } from '../../../src/shared/dates.ts';
 import type {
+  AreaKind,
+  AreaRecord,
   ChecklistItem,
   CompleteTaskInput,
   CreateTaskInput,
@@ -24,8 +26,16 @@ import {
 
 export type SyncStatus = 'idle' | 'syncing' | 'offline' | 'auth_required' | 'error';
 
+export interface ExtPushSummary {
+  pending: number;
+  failed: number;
+  last_error: string | null;
+}
+
 export interface EngineSnapshot {
   tasks: TaskView[];
+  areas: AreaRecord[];
+  extPush: ExtPushSummary;
   outboxCount: number;
   lastSeq: number;
   status: SyncStatus;
@@ -42,6 +52,8 @@ function makeClientId(prefix = 'mut'): string {
 
 export class SyncEngine {
   private tasksMap = new Map<string, TaskView>();
+  private areas: AreaRecord[] = [];
+  private extPush: ExtPushSummary = { pending: 0, failed: 0, last_error: null };
   private outboxCount = 0;
   private lastSeq = 0;
   private status: SyncStatus = navigator.onLine ? 'idle' : 'offline';
@@ -63,6 +75,8 @@ export class SyncEngine {
   getSnapshot(): EngineSnapshot {
     return {
       tasks: Array.from(this.tasksMap.values()).sort((a, b) => b.priority - a.priority || a.num - b.num),
+      areas: this.areas,
+      extPush: this.extPush,
       outboxCount: this.outboxCount,
       lastSeq: this.lastSeq,
       status: this.status,
@@ -77,8 +91,9 @@ export class SyncEngine {
   }
 
   async init(): Promise<void> {
-    const [cachedTasks, outbox, savedSeq, savedToken] = await Promise.all([
+    const [cachedTasks, cachedAreas, outbox, savedSeq, savedToken] = await Promise.all([
       idbGetAllTasks(),
+      idbGetMeta<AreaRecord[]>('areas'),
       idbGetOutbox(),
       idbGetMeta<number>('last_seq'),
       idbGetMeta<string>('bearer_token'),
@@ -87,6 +102,7 @@ export class SyncEngine {
     for (const t of cachedTasks) {
       this.tasksMap.set(t.id, t);
     }
+    this.areas = cachedAreas ?? [];
     this.outboxCount = outbox.length;
     this.lastSeq = savedSeq ?? 0;
     this.bearerToken = savedToken ?? '';
@@ -149,7 +165,6 @@ export class SyncEngine {
     }
 
     if (this.bearerToken) {
-      // EventSource cannot attach custom Authorization headers; poll deltas cleanly.
       this.pollTimer = window.setInterval(() => {
         if (navigator.onLine && this.status !== 'auth_required') {
           void this.pullDeltas();
@@ -176,7 +191,7 @@ export class SyncEngine {
     this.eventSource = es;
   }
 
-  async syncNow(): Promise<void> {
+  async syncNow(forceFull = false): Promise<void> {
     if (!navigator.onLine) {
       this.status = 'offline';
       this.emit();
@@ -191,7 +206,7 @@ export class SyncEngine {
 
       try {
         await this.flushOutbox();
-        if (this.lastSeq === 0 || this.tasksMap.size === 0) {
+        if (forceFull || this.lastSeq === 0 || this.tasksMap.size === 0 || this.areas.length === 0) {
           await this.fullRefresh();
         } else {
           await this.pullDeltas();
@@ -217,22 +232,41 @@ export class SyncEngine {
   }
 
   private async fullRefresh(): Promise<void> {
-    const res = await this.apiFetch<{ tasks: TaskView[]; latest_seq: number }>('GET', '/api/tasks?view=all');
+    const res = await this.apiFetch<{
+      tasks: TaskView[];
+      areas?: AreaRecord[];
+      ext_push?: ExtPushSummary;
+      latest_seq: number;
+    }>('GET', '/api/tasks?view=all');
     this.tasksMap.clear();
     for (const t of res.tasks) {
       this.tasksMap.set(t.id, t);
+    }
+    if (res.areas) {
+      this.areas = res.areas;
+      await idbSetMeta('areas', this.areas);
+    }
+    if (res.ext_push) {
+      this.extPush = res.ext_push;
     }
     this.lastSeq = res.latest_seq;
     await Promise.all([idbReplaceTasks(res.tasks), idbSetMeta('last_seq', this.lastSeq)]);
   }
 
   private async pullDeltas(): Promise<void> {
-    const res = await this.apiFetch<SyncResponse>('GET', `/api/sync?since_seq=${this.lastSeq}`);
+    const [res, syncStatus] = await Promise.all([
+      this.apiFetch<SyncResponse>('GET', `/api/sync?since_seq=${this.lastSeq}`),
+      this.apiFetch<{ latest_seq: number; ext_push: ExtPushSummary }>('GET', '/api/sync/status'),
+    ]);
+    this.extPush = syncStatus.ext_push;
     if (res.deltas.length > 0) {
       await this.applyDeltas(res.deltas, res.latest_seq);
     } else if (res.latest_seq > this.lastSeq) {
       this.lastSeq = res.latest_seq;
       await idbSetMeta('last_seq', this.lastSeq);
+      this.emit();
+    } else {
+      this.emit();
     }
   }
 
@@ -281,7 +315,6 @@ export class SyncEngine {
         this.outboxCount = Math.max(0, this.outboxCount - 1);
       } catch (err) {
         if (err instanceof ApiRequestError && err.status >= 400 && err.status < 500 && err.status !== 401) {
-          // Drop permanently invalid client mutation (e.g. lease conflict 409) and surface message
           await idbRemoveOutbox(item.client_mutation_id);
           this.outboxCount = Math.max(0, this.outboxCount - 1);
           this.errorMessage = err.message;
@@ -309,16 +342,21 @@ export class SyncEngine {
     const clientMutationId = makeClientId('mut');
     const localId = input.id ?? makeClientId('tm');
     const maxNum = Array.from(this.tasksMap.values()).reduce((m, t) => Math.max(m, t.num), 0);
+    const cleanArea = input.area && input.area !== 'inbox' ? input.area : null;
     const optimistic: TaskView = {
       id: localId,
       num: maxNum + 1,
       source_kind: input.source_kind ?? 'local',
       external_ref: input.external_ref ?? null,
+      ext_updated_at: null,
+      ext_snapshot_json: null,
       parent_id: input.parent_id ?? null,
       title: input.title,
       notes: input.notes ?? '',
-      area: input.area ?? 'inbox',
+      area: cleanArea,
+      component: input.component ?? null,
       tags: input.tags ?? [],
+      is_list: Boolean(input.is_list || cleanArea === 'errands'),
       status: input.status ?? (input.defer_at && !isTaskAvailable(input.defer_at, nowIso) ? 'deferred' : 'triage'),
       owner_type: input.owner_type ?? 'human',
       assignee: input.assignee ?? null,
@@ -368,7 +406,6 @@ export class SyncEngine {
   async captureQuick(text: string, url?: string): Promise<void> {
     const clientMutationId = makeClientId('mut');
     const nowIso = new Date().toISOString();
-    // Lightweight optimistic placeholder that reconciles immediately on sync
     const tempId = makeClientId('tm');
     const maxNum = Array.from(this.tasksMap.values()).reduce((m, t) => Math.max(m, t.num), 0);
     const optimistic: TaskView = {
@@ -376,11 +413,15 @@ export class SyncEngine {
       num: maxNum + 1,
       source_kind: 'local',
       external_ref: null,
+      ext_updated_at: null,
+      ext_snapshot_json: null,
       parent_id: null,
       title: text.trim(),
       notes: '',
-      area: 'inbox',
+      area: null,
+      component: null,
       tags: [],
+      is_list: false,
       status: 'triage',
       owner_type: 'human',
       assignee: null,
@@ -415,7 +456,6 @@ export class SyncEngine {
       body: { text, url, client_mutation_id: clientMutationId },
       created_at: nowIso,
     });
-    // Remove temporary optimistic row if server assigned a new ID during sync
     if (this.status === 'idle') {
       const stillTemp = this.tasksMap.get(tempId);
       if (stillTemp && stillTemp.created_at === nowIso) {
@@ -479,6 +519,31 @@ export class SyncEngine {
       method: 'POST',
       route: `/api/tasks/${encodeURIComponent(taskId)}/complete`,
       body: { ...input, client_mutation_id: clientMutationId },
+      created_at: nowIso,
+    });
+  }
+
+  async reopenTask(taskId: string): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const clientMutationId = makeClientId('mut');
+    const existing = this.tasksMap.get(taskId);
+    if (existing) {
+      const updated: TaskView = {
+        ...existing,
+        status: 'ready',
+        closed_at: null,
+        updated_at: nowIso,
+        is_overdue: isTaskOverdue({ deadline_at: existing.deadline_at, status: 'ready' }, nowIso),
+      };
+      this.tasksMap.set(taskId, updated);
+      await idbUpsertTask(updated);
+    }
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'POST',
+      route: `/api/tasks/${encodeURIComponent(taskId)}/reopen`,
+      body: { status: 'ready', client_mutation_id: clientMutationId },
       created_at: nowIso,
     });
   }
@@ -564,6 +629,12 @@ export class SyncEngine {
     });
   }
 
+  async upsertArea(input: { key: string; label: string; kind: AreaKind }): Promise<AreaRecord> {
+    const res = await this.apiFetch<{ area: AreaRecord }>('POST', '/api/areas', input);
+    await this.syncNow(true);
+    return res.area;
+  }
+
   async createShortcutToken(label: string): Promise<{ id: string; token: string }> {
     return this.apiFetch<{ id: string; token: string }>('POST', '/api/tokens', {
       label,
@@ -572,13 +643,19 @@ export class SyncEngine {
     });
   }
 
-  async syncGitHub(): Promise<{ created: number; updated: number; unchanged: number }> {
-    const res = await this.apiFetch<{ created: number; updated: number; unchanged: number }>(
-      'POST',
-      '/api/sync/github',
-      {},
-    );
-    await this.syncNow();
+  async syncGitHub(): Promise<{
+    created: number;
+    updated: number;
+    unchanged: number;
+    pushed?: { processed: number; failed: number };
+  }> {
+    const res = await this.apiFetch<{
+      created: number;
+      updated: number;
+      unchanged: number;
+      pushed?: { processed: number; failed: number };
+    }>('POST', '/api/sync/github', {});
+    await this.syncNow(true);
     return res;
   }
 

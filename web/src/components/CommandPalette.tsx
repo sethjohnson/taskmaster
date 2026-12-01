@@ -59,14 +59,15 @@ export function CommandPalette({
           .filter(
             (t) =>
               t.title.toLowerCase().includes(q) ||
-              t.area.toLowerCase().includes(q) ||
+              (t.area ?? '').toLowerCase().includes(q) ||
+              (t.component ?? '').toLowerCase().includes(q) ||
               `#${t.num}`.includes(q),
           )
           .slice(0, 8)
           .map((t) => ({
             id: t.id,
             title: `#${t.num} ${t.title}`,
-            hint: `${t.area} · ${t.status}`,
+            hint: `${t.area ?? 'inbox'} · ${t.status}`,
             run: () => onOpenTask(t),
           }))
       : [];

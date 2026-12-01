@@ -12,10 +12,13 @@ import {
 import {
   TERMINAL_STATUSES,
   type AgentLease,
+  type AreaKind,
+  type AreaRecord,
   type ChecklistItem,
   type ClaimTaskInput,
   type CompleteTaskInput,
   type CreateTaskInput,
+  type ExtPushQueueItem,
   type HandoffInput,
   type ListFilter,
   type SyncDelta,
@@ -64,11 +67,15 @@ interface RawTaskRow {
   num: number;
   source_kind: string;
   external_ref: string | null;
+  ext_updated_at: string | null;
+  ext_snapshot_json: string | null;
   parent_id: string | null;
   title: string;
   notes: string;
   area: string;
+  component: string | null;
   tags_json: string;
+  is_list: number;
   status: string;
   owner_type: string;
   assignee: string | null;
@@ -86,6 +93,14 @@ interface RawTaskRow {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+}
+
+function normalizeAreaValue(area: string | null | undefined): string {
+  if (!area) return '';
+  const clean = area.trim().toLowerCase();
+  if (!clean || clean === 'inbox') return '';
+  if (clean === 'shopping') return 'errands';
+  return clean;
 }
 
 interface RawChecklistRow {
@@ -120,16 +135,21 @@ export function hashToken(token: string): string {
 }
 
 function mapTaskRow(row: RawTaskRow): TaskRecord {
+  const areaNorm = normalizeAreaValue(row.area);
   return {
     id: row.id,
     num: Number(row.num),
     source_kind: row.source_kind as TaskRecord['source_kind'],
     external_ref: row.external_ref ?? null,
+    ext_updated_at: row.ext_updated_at ?? null,
+    ext_snapshot_json: row.ext_snapshot_json ?? null,
     parent_id: row.parent_id ?? null,
     title: row.title,
     notes: row.notes,
-    area: row.area,
+    area: areaNorm || null,
+    component: row.component ?? null,
     tags: JSON.parse(row.tags_json) as string[],
+    is_list: Boolean(row.is_list),
     status: row.status as TaskStatus,
     owner_type: row.owner_type as TaskRecord['owner_type'],
     assignee: row.assignee ?? null,
@@ -342,6 +362,146 @@ export class TaskStore {
     }));
   }
 
+  private enqueueExtPushInternal(
+    taskId: string,
+    sourceKind: string,
+    actor: string,
+    op: ExtPushQueueItem['op'],
+    payload: Record<string, unknown>,
+    nowIso: string,
+  ): void {
+    if (sourceKind !== 'github' || actor === 'sync:github') return;
+    this.db
+      .prepare(
+        'INSERT INTO ext_push_queue (task_id, op, payload_json, attempts, next_attempt_at, created_at) VALUES (?, ?, ?, 0, ?, ?)',
+      )
+      .run(taskId, op, JSON.stringify(payload), nowIso, nowIso);
+  }
+
+  listAreas(includeArchived = false): AreaRecord[] {
+    const sql = includeArchived
+      ? 'SELECT * FROM areas ORDER BY sort ASC, key ASC'
+      : 'SELECT * FROM areas WHERE archived = 0 ORDER BY sort ASC, key ASC';
+    const rows = this.db.prepare(sql).all() as unknown as Array<{
+      key: string;
+      label: string;
+      kind: string;
+      color: string | null;
+      sort: number;
+      archived: number;
+    }>;
+    return rows.map((r) => ({
+      key: r.key,
+      label: r.label,
+      kind: r.kind as AreaKind,
+      color: r.color ?? null,
+      sort: Number(r.sort),
+      archived: Boolean(r.archived),
+    }));
+  }
+
+  hasArea(key: string): boolean {
+    const clean = normalizeAreaValue(key);
+    if (!clean) return false;
+    const row = this.db
+      .prepare('SELECT key FROM areas WHERE key = ? AND archived = 0')
+      .get(clean) as { key: string } | undefined;
+    return Boolean(row);
+  }
+
+  upsertArea(input: {
+    key: string;
+    label: string;
+    kind: AreaKind;
+    color?: string | null;
+    sort?: number;
+    archived?: boolean;
+  }): AreaRecord {
+    const key = normalizeAreaValue(input.key);
+    if (!key) throw new ValidationError('Area key is required');
+    if (!input.label?.trim()) throw new ValidationError('Area label is required');
+    this.db
+      .prepare(
+        `INSERT INTO areas (key, label, kind, color, sort, archived)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           label = excluded.label,
+           kind = excluded.kind,
+           color = excluded.color,
+           sort = excluded.sort,
+           archived = excluded.archived`,
+      )
+      .run(
+        key,
+        input.label.trim(),
+        input.kind,
+        input.color ?? null,
+        input.sort ?? 50,
+        input.archived ? 1 : 0,
+      );
+    return this.listAreas(true).find((a) => a.key === key)!;
+  }
+
+  listPendingExtPushTaskIds(): Set<string> {
+    const rows = this.db
+      .prepare('SELECT DISTINCT task_id FROM ext_push_queue')
+      .all() as unknown as Array<{ task_id: string }>;
+    return new Set(rows.map((r) => r.task_id));
+  }
+
+  getDueExtPushes(nowIso = new Date().toISOString()): ExtPushQueueItem[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ext_push_queue WHERE next_attempt_at <= ? ORDER BY id ASC LIMIT 50')
+      .all(nowIso) as unknown as Array<{
+      id: number;
+      task_id: string;
+      op: string;
+      payload_json: string;
+      attempts: number;
+      next_attempt_at: string;
+      last_error: string | null;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      task_id: r.task_id,
+      op: r.op as ExtPushQueueItem['op'],
+      payload: JSON.parse(r.payload_json) as Record<string, unknown>,
+      attempts: Number(r.attempts),
+      next_attempt_at: r.next_attempt_at,
+      last_error: r.last_error ?? null,
+      created_at: r.created_at,
+    }));
+  }
+
+  markExtPushDone(queueId: number): void {
+    this.db.prepare('DELETE FROM ext_push_queue WHERE id = ?').run(queueId);
+  }
+
+  markExtPushFailed(queueId: number, errorMsg: string, retryAtIso: string): void {
+    this.db
+      .prepare(
+        'UPDATE ext_push_queue SET attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?',
+      )
+      .run(errorMsg.slice(0, 400), retryAtIso, queueId);
+  }
+
+  getExtPushStatus(): { pending: number; failed: number; last_error: string | null } {
+    const row = this.db
+      .prepare(
+        'SELECT COUNT(*) AS pending, SUM(CASE WHEN attempts > 0 THEN 1 ELSE 0 END) AS failed FROM ext_push_queue',
+      )
+      .get() as { pending: number; failed: number | null };
+    const errRow = this.db
+      .prepare('SELECT last_error FROM ext_push_queue WHERE last_error IS NOT NULL ORDER BY id DESC LIMIT 1')
+      .get() as { last_error: string } | undefined;
+    return {
+      pending: Number(row.pending ?? 0),
+      failed: Number(row.failed ?? 0),
+      last_error: errRow?.last_error ?? null,
+    };
+  }
+
   createTask(input: CreateTaskInput, nowIso = new Date().toISOString()): TaskView {
     if (!input.title || !input.title.trim()) {
       throw new ValidationError('Task title is required');
@@ -362,26 +522,34 @@ export class TaskStore {
       }
 
       const parentId = input.parent_id ? this.resolveTaskId(input.parent_id) : null;
+      const normArea = normalizeAreaValue(input.area);
+      const isList = Boolean(input.is_list || normArea === 'errands');
+      const closedAt = TERMINAL_STATUSES.has(initialStatus) ? nowIso : null;
 
       this.db
         .prepare(
           `INSERT INTO tasks (
-            id, num, source_kind, external_ref, parent_id, title, notes, area,
-            tags_json, status, owner_type, assignee, size, priority,
+            id, num, source_kind, external_ref, ext_updated_at, ext_snapshot_json,
+            parent_id, title, notes, area, component, tags_json, is_list,
+            status, owner_type, assignee, size, priority,
             defer_at, planned_for, day_slot, deadline_at, rrule, recurrence_mode,
             done_when, links_json, rev, created_at, updated_at, closed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
         )
         .run(
           id,
           num,
           input.source_kind ?? 'local',
           input.external_ref ?? null,
+          input.ext_updated_at ?? null,
+          input.ext_snapshot_json ?? null,
           parentId,
           input.title.trim(),
           input.notes ?? '',
-          input.area ?? 'inbox',
+          normArea,
+          input.component ?? null,
           JSON.stringify(input.tags ?? []),
+          isList ? 1 : 0,
           initialStatus,
           input.owner_type ?? 'human',
           input.assignee ?? null,
@@ -397,6 +565,7 @@ export class TaskStore {
           JSON.stringify(input.links ?? []),
           nowIso,
           nowIso,
+          closedAt,
         );
 
       if (input.checklist && input.checklist.length > 0) {
@@ -417,7 +586,7 @@ export class TaskStore {
         }
       }
 
-      this.recordEvent(id, actor, 'task_created', { status: initialStatus, area: input.area ?? 'inbox' }, nowIso);
+      this.recordEvent(id, actor, 'task_created', { status: initialStatus, area: normArea || null }, nowIso);
       const view = this.getTask(id, nowIso);
       this.recordDelta(pendingDeltas, 'task', id, 'upsert', view as unknown as Record<string, unknown>, nowIso);
       this.saveIdempotency(input.client_mutation_id, view, nowIso);
@@ -453,21 +622,29 @@ export class TaskStore {
         throw new ValidationError('Task cannot be its own parent');
       }
 
+      const nextArea =
+        patch.area !== undefined ? normalizeAreaValue(patch.area) : normalizeAreaValue(current.area);
+      const nextIsList =
+        patch.is_list !== undefined ? patch.is_list : current.is_list || nextArea === 'errands';
+
       this.db
         .prepare(
           `UPDATE tasks SET
-            title = ?, notes = ?, area = ?, tags_json = ?, status = ?,
+            title = ?, notes = ?, area = ?, component = ?, tags_json = ?, is_list = ?, status = ?,
             owner_type = ?, assignee = ?, size = ?, priority = ?, parent_id = ?,
             defer_at = ?, planned_for = ?, day_slot = ?, deadline_at = ?,
             rrule = ?, recurrence_mode = ?, done_when = ?, links_json = ?,
+            ext_updated_at = ?, ext_snapshot_json = ?,
             rev = rev + 1, updated_at = ?, closed_at = ?
           WHERE id = ?`,
         )
         .run(
           patch.title !== undefined ? patch.title.trim() : current.title,
           patch.notes ?? current.notes,
-          patch.area ?? current.area,
+          nextArea,
+          patch.component !== undefined ? patch.component : current.component,
           JSON.stringify(patch.tags ?? current.tags),
+          nextIsList ? 1 : 0,
           nextStatus,
           patch.owner_type ?? current.owner_type,
           patch.assignee !== undefined ? patch.assignee : current.assignee,
@@ -482,14 +659,36 @@ export class TaskStore {
           patch.recurrence_mode !== undefined ? patch.recurrence_mode : current.recurrence_mode,
           patch.done_when !== undefined ? patch.done_when : current.done_when,
           JSON.stringify(patch.links ?? current.links),
+          patch.ext_updated_at !== undefined ? patch.ext_updated_at : current.ext_updated_at,
+          patch.ext_snapshot_json !== undefined
+            ? patch.ext_snapshot_json
+            : current.ext_snapshot_json,
           nowIso,
           closedAt,
           id,
         );
 
+      const actor = patch.actor ?? 'human';
+      if (current.status !== nextStatus) {
+        if (TERMINAL_STATUSES.has(current.status) && !TERMINAL_STATUSES.has(nextStatus)) {
+          this.enqueueExtPushInternal(id, current.source_kind, actor, 'reopen', { status: nextStatus }, nowIso);
+        } else if (TERMINAL_STATUSES.has(nextStatus)) {
+          this.enqueueExtPushInternal(
+            id,
+            current.source_kind,
+            actor,
+            'close',
+            { reason: nextStatus === 'wont_do' ? 'not_planned' : 'completed' },
+            nowIso,
+          );
+        } else {
+          this.enqueueExtPushInternal(id, current.source_kind, actor, 'sync_labels', { status: nextStatus }, nowIso);
+        }
+      }
+
       this.recordEvent(
         id,
-        patch.actor ?? 'human',
+        actor,
         'task_updated',
         { from_status: current.status, to_status: nextStatus, reason: patch.reason ?? null },
         nowIso,
@@ -518,7 +717,11 @@ export class TaskStore {
 
     if (filter.area) {
       clauses.push('area = ?');
-      params.push(filter.area);
+      params.push(normalizeAreaValue(filter.area));
+    }
+    if (filter.component) {
+      clauses.push('component = ?');
+      params.push(filter.component);
     }
     if (filter.status) {
       clauses.push('status = ?');
@@ -547,6 +750,11 @@ export class TaskStore {
     const view = filter.view ?? 'all';
     if (view === 'all') return hydrated;
     if (view === 'inbox') return hydrated.filter((t) => t.status === 'triage');
+    if (view === 'errands') {
+      return hydrated.filter(
+        (t) => !TERMINAL_STATUSES.has(t.status) && (t.is_list || t.area === 'errands'),
+      );
+    }
     if (view === 'closed') return hydrated.filter((t) => TERMINAL_STATUSES.has(t.status));
     if (view === 'waiting') {
       return hydrated.filter(
@@ -1070,11 +1278,15 @@ export class TaskStore {
         .prepare('UPDATE tasks SET status = ?, rev = rev + 1, updated_at = ?, closed_at = ? WHERE id = ?')
         .run(targetStatus, nowIso, nowIso, id);
 
+      const closeReason =
+        input.close_reason ?? (targetStatus === 'wont_do' ? 'not_planned' : 'completed');
+      this.enqueueExtPushInternal(id, current.source_kind, actor, 'close', { reason: closeReason }, nowIso);
+
       this.recordEvent(
         id,
         actor,
         targetStatus === 'done' ? 'task_completed' : 'task_wont_do',
-        { proof: input.proof ?? null, note: input.note ?? null },
+        { proof: input.proof ?? null, note: input.note ?? null, close_reason: closeReason },
         nowIso,
       );
 
@@ -1090,11 +1302,11 @@ export class TaskStore {
           this.db
             .prepare(
               `INSERT INTO tasks (
-                id, num, source_kind, external_ref, parent_id, title, notes, area,
-                tags_json, status, owner_type, assignee, size, priority,
+                id, num, source_kind, external_ref, parent_id, title, notes, area, component,
+                tags_json, is_list, status, owner_type, assignee, size, priority,
                 defer_at, planned_for, day_slot, deadline_at, rrule, recurrence_mode,
                 done_when, links_json, rev, created_at, updated_at, closed_at
-              ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)`,
+              ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)`,
             )
             .run(
               nextId,
@@ -1103,8 +1315,10 @@ export class TaskStore {
               current.parent_id,
               current.title,
               current.notes,
-              current.area,
+              normalizeAreaValue(current.area),
+              current.component,
               JSON.stringify(current.tags),
+              current.is_list ? 1 : 0,
               nextStatus,
               current.owner_type,
               current.assignee,
@@ -1238,19 +1452,26 @@ export class TaskStore {
     return lines.slice(-tail).map((line) => JSON.parse(line) as Record<string, unknown>);
   }
 
-  /** Helper for quick NLP-lite capture parsing (area #tag !deadline @planned). */
+  /** Helper for quick NLP-lite capture parsing (#area or #tag, !deadline, @planned, @list). */
   parseQuickCapture(text: string, nowIso = new Date().toISOString()): CreateTaskInput {
     const tokens = text.trim().split(/\s+/);
     const titleParts: string[] = [];
     const tags: string[] = [];
-    let area = 'inbox';
+    let area: string | null = null;
+    let isList = false;
     let plannedFor: string | null = null;
     let deadlineAt: string | null = null;
     let ownerType: CreateTaskInput['owner_type'] = 'human';
 
     for (const tok of tokens) {
       if (tok.startsWith('#') && tok.length > 1) {
-        area = tok.slice(1).toLowerCase();
+        const candidate = tok.slice(1).toLowerCase();
+        if (this.hasArea(candidate) || candidate === 'shopping') {
+          area = normalizeAreaValue(candidate);
+          if (area === 'errands') isList = true;
+        } else {
+          tags.push(candidate);
+        }
       } else if (tok.startsWith('@') && tok.length > 1) {
         const val = tok.slice(1).toLowerCase();
         if (val === 'today') {
@@ -1261,6 +1482,8 @@ export class TaskStore {
           plannedFor = toLocalDateKey(d);
         } else if (val === 'agent') {
           ownerType = 'agent';
+        } else if (val === 'list') {
+          isList = true;
         } else {
           tags.push(val);
         }
@@ -1275,10 +1498,11 @@ export class TaskStore {
       title: titleParts.join(' ') || text.trim(),
       area,
       tags,
+      is_list: isList,
       planned_for: plannedFor,
       deadline_at: deadlineAt,
       owner_type: ownerType,
-      status: plannedFor || area !== 'inbox' ? 'ready' : 'triage',
+      status: plannedFor || area !== null ? 'ready' : 'triage',
     };
   }
 }

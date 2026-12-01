@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CreateTaskInput, DaySlot, OwnerType } from '../../../src/shared/types.ts';
+import type { AreaRecord, CreateTaskInput, DaySlot, OwnerType } from '../../../src/shared/types.ts';
 
 interface CaptureModalProps {
   open: boolean;
-  defaultArea?: string;
+  areas: AreaRecord[];
+  defaultArea?: string | null;
   onClose: () => void;
   onQuickCapture: (text: string, url?: string) => Promise<void>;
   onCreateStructured: (input: CreateTaskInput) => Promise<void>;
@@ -11,6 +12,7 @@ interface CaptureModalProps {
 
 export function CaptureModal({
   open,
+  areas,
   defaultArea,
   onClose,
   onQuickCapture,
@@ -20,7 +22,9 @@ export function CaptureModal({
   const [mode, setMode] = useState<'quick' | 'detailed'>('quick');
   const [quickText, setQuickText] = useState('');
   const [title, setTitle] = useState('');
-  const [area, setArea] = useState(defaultArea ?? 'inbox');
+  const [area, setArea] = useState(defaultArea ?? '');
+  const [tagsText, setTagsText] = useState('');
+  const [isList, setIsList] = useState(false);
   const [ownerType, setOwnerType] = useState<OwnerType>('human');
   const [plannedFor, setPlannedFor] = useState('');
   const [daySlot, setDaySlot] = useState<DaySlot>('day');
@@ -34,7 +38,8 @@ export function CaptureModal({
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (open && !dlg.open) {
-      setArea(defaultArea ?? 'inbox');
+      setArea(defaultArea ?? '');
+      setIsList(defaultArea === 'errands');
       dlg.showModal();
     } else if (!open && dlg.open) {
       dlg.close();
@@ -68,11 +73,19 @@ export function CaptureModal({
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean);
+    const tags = tagsText
+      .split(',')
+      .map((s) => s.trim().toLowerCase().replace(/^#/, ''))
+      .filter(Boolean);
+    const cleanArea = area.trim() || null;
+
     await onCreateStructured({
       title: title.trim(),
-      area: area.trim() || 'inbox',
+      area: cleanArea,
+      tags,
+      is_list: isList || cleanArea === 'errands',
       owner_type: ownerType,
-      status: area !== 'inbox' || plannedFor ? 'ready' : 'triage',
+      status: cleanArea || plannedFor ? 'ready' : 'triage',
       planned_for: plannedFor || null,
       day_slot: plannedFor ? daySlot : null,
       defer_at: deferAt || null,
@@ -82,6 +95,7 @@ export function CaptureModal({
       links: url.trim() ? [{ label: 'Reference', url: url.trim(), kind: 'url' }] : [],
     });
     setTitle('');
+    setTagsText('');
     setChecklistText('');
     setPlannedFor('');
     setDeferAt('');
@@ -123,7 +137,7 @@ export function CaptureModal({
           <>
             <div className="field">
               <label htmlFor="quick-input">
-                Type naturally (`#area`, `@today`, `@tomorrow`, `@agent`, `!YYYY-MM-DD`)
+                Type naturally (`#area` or `#tag`, `@today`, `@tomorrow`, `@agent`, `@list`, `!YYYY-MM-DD`)
               </label>
               <input
                 id="quick-input"
@@ -159,7 +173,14 @@ export function CaptureModal({
             <div className="field-grid">
               <div className="field">
                 <label htmlFor="cap-area">Area</label>
-                <input id="cap-area" value={area} onChange={(e) => setArea(e.target.value)} />
+                <select id="cap-area" value={area} onChange={(e) => setArea(e.target.value)}>
+                  <option value="">(Inbox / Unassigned)</option>
+                  {areas.map((a) => (
+                    <option key={a.key} value={a.key}>
+                      {a.label} ({a.kind})
+                    </option>
+                  ))}
+                </select>
               </div>
               <div className="field">
                 <label htmlFor="cap-owner">Owner</label>
@@ -172,6 +193,15 @@ export function CaptureModal({
                   <option value="shared">Shared (Human + Agent)</option>
                   <option value="agent">Agent</option>
                 </select>
+              </div>
+              <div className="field">
+                <label htmlFor="cap-tags">Tags (comma-separated)</label>
+                <input
+                  id="cap-tags"
+                  placeholder="urgent, phone"
+                  value={tagsText}
+                  onChange={(e) => setTagsText(e.target.value)}
+                />
               </div>
               <div className="field">
                 <label htmlFor="cap-defer">Defer until</label>
@@ -221,6 +251,14 @@ export function CaptureModal({
                 />
               </div>
             </div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.86rem' }}>
+              <input
+                type="checkbox"
+                checked={isList}
+                onChange={(e) => setIsList(e.target.checked)}
+              />
+              Show in Errands &amp; Lists view
+            </label>
             <div className="field">
               <label htmlFor="cap-chk">Checklist steps (one per line)</label>
               <textarea

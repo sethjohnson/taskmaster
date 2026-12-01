@@ -4,39 +4,62 @@ import type { TaskLink, TaskView } from '../../../src/shared/types.ts';
 
 interface TaskRowProps {
   task: TaskView;
+  activeView: string;
+  filteredArea: string | null;
+  focused?: boolean;
   onOpen: (task: TaskView) => void;
   onOpenEmail: (link: TaskLink) => void;
   onComplete: (task: TaskView) => void;
+  onReopen: (task: TaskView) => void;
   onPlanToday: (task: TaskView) => void;
   onDeferTomorrow: (task: TaskView) => void;
   onWontDo: (task: TaskView) => void;
 }
 
+function cleanLocalNotePreview(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_`>#]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function TaskRow({
   task,
+  activeView,
+  filteredArea,
+  focused = false,
   onOpen,
   onOpenEmail,
   onComplete,
+  onReopen,
   onPlanToday,
   onDeferTomorrow,
   onWontDo,
 }: TaskRowProps) {
   const [offsetX, setOffsetX] = useState(0);
+  const [showAllLinks, setShowAllLinks] = useState(false);
   const startX = useRef<number | null>(null);
   const startY = useRef<number | null>(null);
   const swiping = useRef(false);
 
   const isClosed = task.status === 'done' || task.status === 'wont_do';
   const checkedCount = task.checklist.filter((c) => c.checked).length;
+  const todayKey = toLocalDateKey();
 
-  function handlePointerDown(e: React.PointerEvent) {
-    if (e.pointerType !== 'touch') return;
+  function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerType !== 'touch' || isClosed) return;
     startX.current = e.clientX;
     startY.current = e.clientY;
     swiping.current = false;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unavailable
+    }
   }
 
-  function handlePointerMove(e: React.PointerEvent) {
+  function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
     if (startX.current === null || startY.current === null) return;
     const dx = e.clientX - startX.current;
     const dy = e.clientY - startY.current;
@@ -48,52 +71,155 @@ export function TaskRow({
     }
   }
 
-  function handlePointerEnd() {
-    if (swiping.current) {
-      if (offsetX > 72 && !isClosed) {
-        onComplete(task);
-      } else if (offsetX < -72 && !isClosed) {
-        onDeferTomorrow(task);
-      }
-    }
+  function resetGesture(e: React.PointerEvent<HTMLDivElement>) {
     startX.current = null;
     startY.current = null;
     swiping.current = false;
     setOffsetX(0);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
   }
 
-  const todayKey = toLocalDateKey();
+  function handlePointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    const wasSwiping = swiping.current;
+    const finalOffset = offsetX;
+    resetGesture(e);
+    if (!wasSwiping || isClosed) return;
+    if (finalOffset > 72) {
+      onComplete(task);
+    } else if (finalOffset < -72) {
+      if (activeView === 'inbox') {
+        onPlanToday(task);
+      } else {
+        onDeferTomorrow(task);
+      }
+    }
+  }
+
+  // Filter redundant GitHub self-link when it duplicates external_ref unless we want it clickable
+  const visibleLinks = showAllLinks ? task.links : task.links.slice(0, 2);
+  const hiddenLinkCount = Math.max(0, task.links.length - 2);
+
+  // Build plain-text dot-separated metadata segments
+  const metaSegments: Array<{ text: string; tone?: 'danger' | 'warn' }> = [
+    { text: `#${task.num}` },
+  ];
+
+  if (task.area && task.area !== filteredArea) {
+    metaSegments.push({ text: task.component ? `${task.area}/${task.component}` : task.area });
+  } else if (task.component) {
+    metaSegments.push({ text: task.component });
+  }
+
+  if (task.source_kind === 'github') {
+    metaSegments.push({ text: 'GH' });
+  }
+
+  if (task.status === 'waiting_on_human' && activeView !== 'waiting') {
+    metaSegments.push({ text: 'waiting on me', tone: 'warn' });
+  } else if (task.status === 'waiting_on_agent' && activeView !== 'waiting') {
+    metaSegments.push({ text: 'waiting on agent' });
+  } else if (task.status === 'in_review' && activeView !== 'waiting') {
+    metaSegments.push({ text: 'in review', tone: 'warn' });
+  }
+
+  if (task.lease) {
+    metaSegments.push({ text: `leased:${task.lease.agent_id}` });
+  }
+
+  if (task.planned_for && !(activeView === 'today' && task.planned_for <= todayKey)) {
+    metaSegments.push({
+      text: `${task.planned_for === todayKey ? 'today' : `plan ${task.planned_for}`}${task.day_slot === 'evening' ? ' eve' : ''}`,
+    });
+  }
+
+  if (task.deadline_at) {
+    metaSegments.push({
+      text: task.is_overdue
+        ? `overdue ${task.deadline_at.slice(0, 10)}`
+        : `due ${task.deadline_at.slice(0, 10)}`,
+      tone: task.is_overdue ? 'danger' : undefined,
+    });
+  }
+
+  if (!task.is_available && task.defer_at) {
+    metaSegments.push({ text: `defer ${task.defer_at.slice(0, 10)}` });
+  }
+
+  if (task.checklist.length > 0) {
+    metaSegments.push({ text: `${checkedCount}/${task.checklist.length} steps` });
+  }
+
+  if (task.blocked_by.length > 0) {
+    metaSegments.push({ text: `blocked (${task.blocked_by.length})` });
+  }
+
+  for (const tag of task.tags.slice(0, 2)) {
+    metaSegments.push({ text: `#${tag}` });
+  }
+
+  const localNote =
+    task.source_kind === 'local' && task.notes ? cleanLocalNotePreview(task.notes) : '';
+
+  const swipeDir = offsetX > 18 ? 'right' : offsetX < -18 ? 'left' : null;
+  const swipeReady = Math.abs(offsetX) > 72;
 
   return (
-    <div className="task-row-wrap">
+    <div
+      className={`task-row-wrap${focused ? ' row-focused' : ''}`}
+      data-task-id={task.id}
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          onOpen(task);
+        }
+      }}
+    >
+      {swipeDir && (
+        <div
+          className={`swipe-reveal ${swipeDir}${swipeReady ? ' armed' : ''}`}
+          aria-hidden="true"
+        >
+          {swipeDir === 'right'
+            ? 'Done'
+            : activeView === 'inbox'
+              ? 'Today'
+              : 'Tomorrow'}
+        </div>
+      )}
+
       <div
         className={`task-row${task.is_overdue ? ' overdue' : ''}`}
         style={offsetX !== 0 ? { transform: `translateX(${offsetX}px)` } : undefined}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerEnd}
-        onPointerCancel={handlePointerEnd}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={resetGesture}
       >
         <button
           type="button"
           className={`check-circle${isClosed ? ' done' : ''}`}
-          aria-label={`Mark ${task.title} done`}
-          onClick={() => onComplete(task)}
+          aria-label={isClosed ? `Reopen ${task.title}` : `Mark ${task.title} done`}
+          onClick={() => (isClosed ? onReopen(task) : onComplete(task))}
         >
           {isClosed ? '✓' : ''}
         </button>
 
         <div className="task-body" onClick={() => onOpen(task)}>
-          <div className="task-title-line">
-            <span className="task-num">#{task.num}</span>
-            <span className={`task-title${isClosed ? ' done-text' : ''}`}>{task.title}</span>
-          </div>
+          <div className={`task-title${isClosed ? ' done-text' : ''}`}>{task.title}</div>
 
-          {task.notes && <div className="task-notes-preview">{task.notes}</div>}
+          {localNote && <div className="task-notes-preview">{localNote}</div>}
 
           {task.links.length > 0 && (
             <div className="link-pills">
-              {task.links.map((link, idx) => {
+              {visibleLinks.map((link, idx) => {
                 const isGmail = link.kind === 'gmail' || link.url.includes('mail.google.com');
                 if (isGmail) {
                   return (
@@ -123,38 +249,40 @@ export function TaskRow({
                   </a>
                 );
               })}
+              {hiddenLinkCount > 0 && !showAllLinks && (
+                <button
+                  type="button"
+                  className="link-pill link-more"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowAllLinks(true);
+                  }}
+                >
+                  +{hiddenLinkCount}
+                </button>
+              )}
+              {showAllLinks && task.links.length > 2 && (
+                <button
+                  type="button"
+                  className="link-pill link-more"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowAllLinks(false);
+                  }}
+                >
+                  Less
+                </button>
+              )}
             </div>
           )}
 
-          <div className="badge-row">
-            <span className="badge area">{task.area}</span>
-            {task.source_kind === 'github' && task.external_ref && (
-              <span className="badge">{task.external_ref}</span>
-            )}
-            {task.status === 'waiting_on_human' && <span className="badge waiting">waiting on me</span>}
-            {task.status === 'waiting_on_agent' && <span className="badge agent">waiting on agent</span>}
-            {task.status === 'in_review' && <span className="badge agent">in review</span>}
-            {task.lease && <span className="badge agent">leased: {task.lease.agent_id}</span>}
-            {task.planned_for && (
-              <span className="badge planned">
-                {task.planned_for === todayKey ? 'today' : `plan ${task.planned_for}`}
-                {task.day_slot === 'evening' ? ' (eve)' : ''}
+          <div className="task-meta-line">
+            {metaSegments.map((seg, idx) => (
+              <span key={`${seg.text}-${idx}`}>
+                {idx > 0 ? <span className="meta-dot"> · </span> : null}
+                <span className={seg.tone ? `meta-${seg.tone}` : undefined}>{seg.text}</span>
               </span>
-            )}
-            {task.deadline_at && (
-              <span className={`badge${task.is_overdue ? ' overdue' : ''}`}>
-                {task.is_overdue ? `overdue ${task.deadline_at.slice(0, 10)}` : `due ${task.deadline_at.slice(0, 10)}`}
-              </span>
-            )}
-            {!task.is_available && task.defer_at && (
-              <span className="badge">defer {task.defer_at.slice(0, 10)}</span>
-            )}
-            {task.checklist.length > 0 && (
-              <span className="badge">
-                {checkedCount}/{task.checklist.length} steps
-              </span>
-            )}
-            {task.blocked_by.length > 0 && <span className="badge">blocked ({task.blocked_by.length})</span>}
+            ))}
           </div>
         </div>
 

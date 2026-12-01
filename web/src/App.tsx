@@ -1,10 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isTaskForToday, toLocalDateKey } from '../../src/shared/dates.ts';
-import { TERMINAL_STATUSES, type TaskLink, type TaskView } from '../../src/shared/types.ts';
+import {
+  TERMINAL_STATUSES,
+  type OwnerType,
+  type SourceKind,
+  type TaskLink,
+  type TaskView,
+} from '../../src/shared/types.ts';
 import { CaptureModal } from './components/CaptureModal.tsx';
 import { CommandPalette, type PaletteAction } from './components/CommandPalette.tsx';
 import { EmailReaderModal } from './components/EmailReaderModal.tsx';
+import { FiltersModal, type ScopeFilter } from './components/FiltersModal.tsx';
+import { MoreModal } from './components/MoreModal.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
+import { SkipModal } from './components/SkipModal.tsx';
 import { TaskModal } from './components/TaskModal.tsx';
 import { TaskRow } from './components/TaskRow.tsx';
 import { TemplatesModal } from './components/TemplatesModal.tsx';
@@ -13,14 +22,32 @@ import { SyncEngine, type EngineSnapshot } from './sync/engine.ts';
 type PrimaryViewKey = 'inbox' | 'today' | 'ready' | 'waiting' | 'errands' | 'projects';
 type ViewKey = PrimaryViewKey | 'closed';
 
-const NAV_ITEMS: Array<{ key: PrimaryViewKey; label: string; short: string; chord: string }> = [
-  { key: 'inbox', label: 'Inbox', short: 'Inbox', chord: 'G I' },
-  { key: 'today', label: 'Today', short: 'Today', chord: 'G T' },
-  { key: 'ready', label: 'Ready', short: 'Ready', chord: 'G R' },
-  { key: 'waiting', label: 'Waiting & Review', short: 'Wait', chord: 'G W' },
-  { key: 'errands', label: 'Errands & Lists', short: 'Lists', chord: 'G E' },
-  { key: 'projects', label: 'Projects', short: 'Proj', chord: 'G P' },
+const SIDEBAR_NAV: Array<{ key: PrimaryViewKey; label: string; chord: string }> = [
+  { key: 'inbox', label: 'Inbox', chord: 'G I' },
+  { key: 'today', label: 'Today', chord: 'G T' },
+  { key: 'ready', label: 'Ready', chord: 'G R' },
+  { key: 'waiting', label: 'Waiting & Review', chord: 'G W' },
+  { key: 'errands', label: 'Errands & Lists', chord: 'G E' },
+  { key: 'projects', label: 'Projects', chord: 'G P' },
 ];
+
+interface PendingUndoItem {
+  id: string;
+  taskId: string;
+  label: string;
+  timer: number;
+  optimisticHidden?: boolean;
+  commit: () => Promise<void>;
+}
+
+function loadViewScopes(): Record<string, ScopeFilter> {
+  try {
+    const raw = localStorage.getItem('tm_view_scopes');
+    return raw ? (JSON.parse(raw) as Record<string, ScopeFilter>) : {};
+  } catch {
+    return {};
+  }
+}
 
 export function App() {
   const engineRef = useRef<SyncEngine | null>(null);
@@ -31,23 +58,50 @@ export function App() {
 
   const [snap, setSnap] = useState<EngineSnapshot>(() => engine.getSnapshot());
   const [view, setView] = useState<ViewKey>('today');
-  const [areaFilter, setAreaFilter] = useState<string>('all');
-  const [sourceFilter, setSourceFilter] = useState<'all' | 'local' | 'github'>('all');
+  const [scopesByView, setScopesByView] = useState<Record<string, ScopeFilter>>(loadViewScopes);
+  const [areaFilter, setAreaFilter] = useState<string | null>(null);
+  const [componentFilter, setComponentFilter] = useState<string | null>(null);
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [ownerFilter, setOwnerFilter] = useState<'all' | OwnerType>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | SourceKind>('all');
   const [search, setSearch] = useState('');
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [hideDoneSteps, setHideDoneSteps] = useState(true);
   const [wakeLockActive, setWakeLockActive] = useState(false);
+  const [nowIso, setNowIso] = useState(() => new Date().toISOString());
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
 
   const [captureOpen, setCaptureOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [emailLink, setEmailLink] = useState<TaskLink | null>(null);
+  const [skipTarget, setSkipTarget] = useState<TaskView | null>(null);
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [pendingUndo, setPendingUndo] = useState<PendingUndoItem | null>(null);
+  const [hiddenTaskIds, setHiddenTaskIds] = useState<Set<string>>(() => new Set());
 
   const searchRef = useRef<HTMLInputElement>(null);
   const pendingChord = useRef<string | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const pendingUndoRef = useRef<PendingUndoItem | null>(null);
+  pendingUndoRef.current = pendingUndo;
+
+  const scope = scopesByView[view] ?? 'all';
+  const setScopeForView = (nextScope: ScopeFilter) => {
+    setScopesByView((prev) => {
+      const updated = { ...prev, [view]: nextScope };
+      try {
+        localStorage.setItem('tm_view_scopes', JSON.stringify(updated));
+      } catch {
+        // ignore storage quota
+      }
+      return updated;
+    });
+  };
 
   useEffect(() => {
     const unsub = engine.subscribe(setSnap);
@@ -55,7 +109,317 @@ export function App() {
     return unsub;
   }, [engine]);
 
-  // Keyboard shortcuts: Cmd/Ctrl+K, C capture, / search, G+{I,T,R,W,E}
+  // Refresh clock on minute tick and visibilitychange so overnight iPhone PWA wakes show current Today
+  useEffect(() => {
+    const bump = () => setNowIso(new Date().toISOString());
+    const id = window.setInterval(bump, 60000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        bump();
+        if (navigator.onLine) void engine.syncNow();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [engine]);
+
+  const flushPendingUndoNow = useCallback(async () => {
+    const current = pendingUndoRef.current;
+    if (!current) return;
+    window.clearTimeout(current.timer);
+    setPendingUndo(null);
+    setHiddenTaskIds((prev) => {
+      const next = new Set(prev);
+      next.delete(current.taskId);
+      return next;
+    });
+    await current.commit();
+  }, []);
+
+  const scheduleUndoAction = useCallback(
+    (task: TaskView, label: string, commit: () => Promise<void>) => {
+      if (pendingUndoRef.current) {
+        void flushPendingUndoNow();
+      }
+      setHiddenTaskIds((prev) => {
+        const next = new Set(prev);
+        next.add(task.id);
+        return next;
+      });
+      const timer = window.setTimeout(() => {
+        setPendingUndo(null);
+        setHiddenTaskIds((prev) => {
+          const next = new Set(prev);
+          next.delete(task.id);
+          return next;
+        });
+        void commit();
+      }, 6000);
+      setPendingUndo({
+        id: `${task.id}-${Date.now()}`,
+        taskId: task.id,
+        label,
+        timer,
+        optimisticHidden: true,
+        commit,
+      });
+    },
+    [flushPendingUndoNow],
+  );
+
+  const triggerUndo = useCallback(() => {
+    const current = pendingUndoRef.current;
+    if (!current) return;
+    window.clearTimeout(current.timer);
+    setPendingUndo(null);
+    setHiddenTaskIds((prev) => {
+      const next = new Set(prev);
+      next.delete(current.taskId);
+      return next;
+    });
+  }, []);
+
+  const todayKey = toLocalDateKey(nowIso);
+  const tomorrowKey = useMemo(() => {
+    const d = new Date(nowIso);
+    d.setDate(d.getDate() + 1);
+    return toLocalDateKey(d);
+  }, [nowIso]);
+
+  const areaKindMap = useMemo(() => {
+    const map = new Map<string, 'life' | 'work'>();
+    for (const a of snap.areas) map.set(a.key, a.kind);
+    return map;
+  }, [snap.areas]);
+
+  const openSet = useMemo(
+    () => new Set(snap.tasks.filter((t) => !TERMINAL_STATUSES.has(t.status)).map((t) => t.id)),
+    [snap.tasks],
+  );
+  const hasOpenBlocker = useCallback(
+    (t: TaskView) => t.blocked_by.some((id) => openSet.has(id)),
+    [openSet],
+  );
+
+  const openCountsByArea = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const t of snap.tasks) {
+      if (TERMINAL_STATUSES.has(t.status) || hiddenTaskIds.has(t.id) || !t.area) continue;
+      counts[t.area] = (counts[t.area] ?? 0) + 1;
+    }
+    return counts;
+  }, [snap.tasks, hiddenTaskIds]);
+
+  const componentCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of snap.tasks) {
+      if (TERMINAL_STATUSES.has(t.status) || hiddenTaskIds.has(t.id) || !t.component) continue;
+      if (areaFilter && t.area !== areaFilter) continue;
+      counts.set(t.component, (counts.get(t.component) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [snap.tasks, hiddenTaskIds, areaFilter]);
+
+  const tagCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of snap.tasks) {
+      if (TERMINAL_STATUSES.has(t.status) || hiddenTaskIds.has(t.id)) continue;
+      for (const tag of t.tags) {
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+      .slice(0, 20);
+  }, [snap.tasks, hiddenTaskIds]);
+
+  const matchesActiveFilters = useCallback(
+    (t: TaskView) => {
+      if (hiddenTaskIds.has(t.id)) return false;
+
+      if (scope !== 'all') {
+        const kind = t.area ? areaKindMap.get(t.area) ?? (t.source_kind === 'github' ? 'work' : 'life') : 'life';
+        if (kind !== scope) return false;
+      }
+
+      if (areaFilter !== null && t.area !== areaFilter) return false;
+      if (componentFilter !== null && t.component !== componentFilter) return false;
+      if (tagFilter !== null && !t.tags.includes(tagFilter)) return false;
+      if (ownerFilter !== 'all' && t.owner_type !== ownerFilter) return false;
+      if (sourceFilter !== 'all' && t.source_kind !== sourceFilter) return false;
+
+      const rawSearch = search.trim().toLowerCase();
+      if (rawSearch) {
+        const terms = rawSearch.split(/\s+/);
+        for (const term of terms) {
+          if (term === 'is:github') {
+            if (t.source_kind !== 'github') return false;
+          } else if (term === 'is:local') {
+            if (t.source_kind !== 'local') return false;
+          } else if (term === 'is:agent') {
+            if (t.owner_type !== 'agent') return false;
+          } else if (term.startsWith('area:')) {
+            if ((t.area ?? '') !== term.slice(5)) return false;
+          } else if (term.startsWith('tag:')) {
+            if (!t.tags.includes(term.slice(4))) return false;
+          } else if (/^#\d+$/.test(term)) {
+            if (`#${t.num}` !== term) return false;
+          } else {
+            const hay = `${t.title} ${t.notes} ${t.area ?? ''} ${t.component ?? ''} ${t.external_ref ?? ''} ${t.tags.join(' ')}`.toLowerCase();
+            if (!hay.includes(term)) return false;
+          }
+        }
+      }
+      return true;
+    },
+    [
+      hiddenTaskIds,
+      scope,
+      areaKindMap,
+      areaFilter,
+      componentFilter,
+      tagFilter,
+      ownerFilter,
+      sourceFilter,
+      search,
+    ],
+  );
+
+  const projects = useMemo(() => {
+    const childrenByParent = new Map<string, TaskView[]>();
+    for (const t of snap.tasks) {
+      if (t.parent_id) {
+        const list = childrenByParent.get(t.parent_id) ?? [];
+        list.push(t);
+        childrenByParent.set(t.parent_id, list);
+      }
+    }
+    return snap.tasks
+      .filter((t) => childrenByParent.has(t.id) && !TERMINAL_STATUSES.has(t.status))
+      .map((parent) => {
+        const allChildren = childrenByParent.get(parent.id) ?? [];
+        const visibleChildren = allChildren.filter(matchesActiveFilters);
+        const doneCount = visibleChildren.filter((c) => TERMINAL_STATUSES.has(c.status)).length;
+        return { parent, children: visibleChildren, doneCount };
+      })
+      .filter((p) => p.children.length > 0 || matchesActiveFilters(p.parent));
+  }, [snap.tasks, matchesActiveFilters]);
+
+  const counts = useMemo(() => {
+    const visibleOpen = snap.tasks.filter((t) => !hiddenTaskIds.has(t.id));
+    const inbox = visibleOpen.filter((t) => t.status === 'triage').length;
+    const today = visibleOpen.filter((t) => isTaskForToday(t, nowIso) && !hasOpenBlocker(t)).length;
+    const ready = visibleOpen.filter(
+      (t) => (t.status === 'ready' || t.status === 'deferred') && t.is_available && !hasOpenBlocker(t),
+    ).length;
+    const waiting = visibleOpen.filter(
+      (t) => t.status === 'waiting_on_human' || t.status === 'waiting_on_agent' || t.status === 'in_review',
+    ).length;
+    const waitingNeedsHuman = visibleOpen.filter(
+      (t) => t.status === 'waiting_on_human' || t.status === 'in_review',
+    ).length;
+    const errands = visibleOpen.filter(
+      (t) => !TERMINAL_STATUSES.has(t.status) && (t.is_list || t.area === 'errands'),
+    ).length;
+    return {
+      inbox,
+      today,
+      ready,
+      waiting,
+      waitingNeedsHuman,
+      errands,
+      projects: projects.length,
+    };
+  }, [snap.tasks, hiddenTaskIds, nowIso, hasOpenBlocker, projects.length]);
+
+  const visibleTasks = useMemo(() => {
+    return snap.tasks.filter((t) => {
+      if (!matchesActiveFilters(t)) return false;
+      if (view === 'inbox') return t.status === 'triage';
+      if (view === 'today') return isTaskForToday(t, nowIso) && !hasOpenBlocker(t);
+      if (view === 'ready') {
+        return (t.status === 'ready' || t.status === 'deferred') && t.is_available && !hasOpenBlocker(t);
+      }
+      if (view === 'waiting') {
+        return t.status === 'waiting_on_human' || t.status === 'waiting_on_agent' || t.status === 'in_review';
+      }
+      if (view === 'errands') {
+        return !TERMINAL_STATUSES.has(t.status) && (t.is_list || t.area === 'errands');
+      }
+      if (view === 'projects') {
+        return Boolean(t.parent_id);
+      }
+      return TERMINAL_STATUSES.has(t.status);
+    });
+  }, [snap.tasks, view, matchesActiveFilters, nowIso, hasOpenBlocker]);
+
+  const handleCompleteWithUndo = useCallback(
+    (task: TaskView) => {
+      const label =
+        task.source_kind === 'github' && task.external_ref
+          ? `Closed ${task.external_ref} on GitHub`
+          : `Completed #${task.num}`;
+      scheduleUndoAction(task, label, () => engine.completeTask(task.id, { status: 'done' }));
+    },
+    [engine, scheduleUndoAction],
+  );
+
+  const handleSkipRequest = useCallback(
+    (task: TaskView) => {
+      if (task.source_kind === 'github') {
+        setSkipTarget(task);
+        return;
+      }
+      scheduleUndoAction(task, `Skipped #${task.num}`, () =>
+        engine.completeTask(task.id, { status: 'wont_do', close_reason: 'not_planned' }),
+      );
+    },
+    [engine, scheduleUndoAction],
+  );
+
+  const handleDeferTomorrowWithUndo = useCallback(
+    (task: TaskView) => {
+      scheduleUndoAction(task, `Moved #${task.num} to tomorrow`, () =>
+        engine.updateTask(task.id, {
+          status: 'deferred',
+          defer_at: tomorrowKey,
+          planned_for: tomorrowKey,
+        }),
+      );
+    },
+    [engine, scheduleUndoAction, tomorrowKey],
+  );
+
+  const handlePlanToday = useCallback(
+    (task: TaskView) => {
+      void engine.updateTask(task.id, {
+        status: task.status === 'triage' || task.status === 'deferred' ? 'ready' : task.status,
+        planned_for: todayKey,
+        day_slot: 'day',
+        defer_at: null,
+      });
+    },
+    [engine, todayKey],
+  );
+
+  const anyModalOpen =
+    captureOpen ||
+    paletteOpen ||
+    settingsOpen ||
+    templatesOpen ||
+    filtersOpen ||
+    moreOpen ||
+    Boolean(selectedTaskId) ||
+    Boolean(emailLink) ||
+    Boolean(skipTarget);
+
+  // Keyboard shortcuts: Cmd/Ctrl+K, C capture, / search, G+{I,T,R,W,E,P}, j/k/x/t/d/z/Enter
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -68,9 +432,7 @@ export function App() {
       const inInput =
         target &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
-      if (inInput || captureOpen || paletteOpen || settingsOpen || selectedTaskId) {
-        return;
-      }
+      if (inInput || anyModalOpen) return;
 
       const key = e.key.toLowerCase();
       if (pendingChord.current === 'g') {
@@ -89,101 +451,67 @@ export function App() {
         window.setTimeout(() => {
           pendingChord.current = null;
         }, 900);
-      } else if (key === 'c') {
+        return;
+      }
+      if (key === 'c') {
         e.preventDefault();
         setCaptureOpen(true);
       } else if (key === '/') {
         e.preventDefault();
-        searchRef.current?.focus();
+        setMobileSearchOpen(true);
+        window.setTimeout(() => searchRef.current?.focus(), 0);
+      } else if (key === 'z' && pendingUndoRef.current) {
+        e.preventDefault();
+        triggerUndo();
+      } else if (key === 'j' || key === 'k') {
+        if (visibleTasks.length === 0) return;
+        e.preventDefault();
+        const idx = visibleTasks.findIndex((t) => t.id === focusedTaskId);
+        const nextIdx =
+          key === 'j'
+            ? Math.min(visibleTasks.length - 1, idx < 0 ? 0 : idx + 1)
+            : Math.max(0, idx < 0 ? 0 : idx - 1);
+        const nextTask = visibleTasks[nextIdx];
+        if (nextTask) {
+          setFocusedTaskId(nextTask.id);
+          const el = document.querySelector(`[data-task-id="${nextTask.id}"]`) as HTMLElement | null;
+          el?.focus();
+        }
+      } else if (focusedTaskId) {
+        const focusedTask = visibleTasks.find((t) => t.id === focusedTaskId);
+        if (!focusedTask) return;
+        if (key === 'x') {
+          e.preventDefault();
+          if (TERMINAL_STATUSES.has(focusedTask.status)) {
+            void engine.reopenTask(focusedTask.id);
+          } else {
+            handleCompleteWithUndo(focusedTask);
+          }
+        } else if (key === 't') {
+          e.preventDefault();
+          handlePlanToday(focusedTask);
+        } else if (key === 'd') {
+          e.preventDefault();
+          handleDeferTomorrowWithUndo(focusedTask);
+        } else if (key === 'enter') {
+          e.preventDefault();
+          setSelectedTaskId(focusedTask.id);
+        }
       }
     }
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [captureOpen, paletteOpen, settingsOpen, selectedTaskId]);
-
-  const nowIso = new Date().toISOString();
-  const openSet = useMemo(
-    () => new Set(snap.tasks.filter((t) => !TERMINAL_STATUSES.has(t.status)).map((t) => t.id)),
-    [snap.tasks],
-  );
-  const hasOpenBlocker = (t: TaskView) => t.blocked_by.some((id) => openSet.has(id));
-
-  const projects = useMemo(() => {
-    const childrenByParent = new Map<string, TaskView[]>();
-    for (const t of snap.tasks) {
-      if (t.parent_id) {
-        const list = childrenByParent.get(t.parent_id) ?? [];
-        list.push(t);
-        childrenByParent.set(t.parent_id, list);
-      }
-    }
-    return snap.tasks
-      .filter((t) => childrenByParent.has(t.id))
-      .map((parent) => {
-        const children = childrenByParent.get(parent.id) ?? [];
-        const doneCount = children.filter((c) => TERMINAL_STATUSES.has(c.status)).length;
-        return { parent, children, doneCount };
-      });
-  }, [snap.tasks]);
-
-  const counts = useMemo(() => {
-    const inbox = snap.tasks.filter((t) => t.status === 'triage').length;
-    const today = snap.tasks.filter((t) => isTaskForToday(t, nowIso) && !hasOpenBlocker(t)).length;
-    const ready = snap.tasks.filter(
-      (t) => (t.status === 'ready' || t.status === 'deferred') && t.is_available && !hasOpenBlocker(t),
-    ).length;
-    const waiting = snap.tasks.filter(
-      (t) => t.status === 'waiting_on_human' || t.status === 'waiting_on_agent' || t.status === 'in_review',
-    ).length;
-    const errands = snap.tasks.filter(
-      (t) =>
-        !TERMINAL_STATUSES.has(t.status) &&
-        (t.area === 'errands' || t.area === 'shopping' || t.checklist.length > 0),
-    ).length;
-    return { inbox, today, ready, waiting, errands, projects: projects.length };
-  }, [snap.tasks, nowIso, openSet, projects.length]);
-
-  const areas = useMemo(() => {
-    const set = new Set<string>();
-    for (const t of snap.tasks) set.add(t.area);
-    return Array.from(set).sort();
-  }, [snap.tasks]);
-
-  const visibleTasks = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return snap.tasks.filter((t) => {
-      if (areaFilter !== 'all' && t.area !== areaFilter) return false;
-      if (sourceFilter !== 'all' && t.source_kind !== sourceFilter) return false;
-      if (
-        q &&
-        !t.title.toLowerCase().includes(q) &&
-        !t.area.toLowerCase().includes(q) &&
-        !t.notes.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-
-      if (view === 'inbox') return t.status === 'triage';
-      if (view === 'today') return isTaskForToday(t, nowIso) && !hasOpenBlocker(t);
-      if (view === 'ready') {
-        return (t.status === 'ready' || t.status === 'deferred') && t.is_available && !hasOpenBlocker(t);
-      }
-      if (view === 'waiting') {
-        return t.status === 'waiting_on_human' || t.status === 'waiting_on_agent' || t.status === 'in_review';
-      }
-      if (view === 'errands') {
-        return (
-          !TERMINAL_STATUSES.has(t.status) &&
-          (t.area === 'errands' || t.area === 'shopping' || t.checklist.length > 0)
-        );
-      }
-      if (view === 'projects') {
-        return Boolean(t.parent_id);
-      }
-      return TERMINAL_STATUSES.has(t.status);
-    });
-  }, [snap.tasks, view, areaFilter, sourceFilter, search, nowIso, openSet]);
+  }, [
+    anyModalOpen,
+    visibleTasks,
+    focusedTaskId,
+    engine,
+    triggerUndo,
+    handleCompleteWithUndo,
+    handlePlanToday,
+    handleDeferTomorrowWithUndo,
+  ]);
 
   const selectedTask = useMemo(
     () => (selectedTaskId ? snap.tasks.find((t) => t.id === selectedTaskId) ?? null : null),
@@ -216,44 +544,58 @@ export function App() {
     { id: 'v-errands', label: 'Go to Errands & Lists', hint: 'G E', run: () => setView('errands') },
     { id: 'v-projects', label: 'Go to Projects', hint: 'G P', run: () => setView('projects') },
     { id: 'v-closed', label: 'Go to Completed / Closed', run: () => setView('closed') },
+    { id: 'filters', label: 'Open Filters', run: () => setFiltersOpen(true) },
     { id: 'sync', label: 'Sync Now', run: () => void engine.syncNow() },
     { id: 'sync-gh', label: 'Sync GitHub Issues', run: () => void engine.syncGitHub() },
     { id: 'templates', label: 'Open Checklist Templates', run: () => setTemplatesOpen(true) },
-    { id: 'settings', label: 'Open Sync & iPhone Setup', run: () => setSettingsOpen(true) },
+    { id: 'settings', label: 'Open Areas & iPhone Setup', run: () => setSettingsOpen(true) },
   ];
-
-  const todayKey = toLocalDateKey();
-  const tomorrowDate = new Date();
-  tomorrowDate.setDate(tomorrowDate.getDate() + 1);
-  const tomorrowKey = toLocalDateKey(tomorrowDate);
 
   const renderTaskRow = (task: TaskView) => (
     <TaskRow
       key={task.id}
       task={task}
+      activeView={view}
+      filteredArea={areaFilter}
+      focused={focusedTaskId === task.id}
       onOpen={(t) => setSelectedTaskId(t.id)}
       onOpenEmail={(link) => setEmailLink(link)}
-      onComplete={(t) => void engine.completeTask(t.id, { status: 'done' })}
-      onPlanToday={(t) =>
-        void engine.updateTask(t.id, {
-          status: t.status === 'triage' ? 'ready' : t.status,
-          planned_for: todayKey,
-          day_slot: 'day',
-        })
-      }
-      onDeferTomorrow={(t) =>
-        void engine.updateTask(t.id, {
-          status: 'deferred',
-          defer_at: tomorrowKey,
-          planned_for: tomorrowKey,
-        })
-      }
-      onWontDo={(t) => void engine.completeTask(t.id, { status: 'wont_do' })}
+      onComplete={handleCompleteWithUndo}
+      onReopen={(t) => void engine.reopenTask(t.id)}
+      onPlanToday={handlePlanToday}
+      onDeferTomorrow={handleDeferTomorrowWithUndo}
+      onWontDo={handleSkipRequest}
     />
   );
 
   const daytimeToday = visibleTasks.filter((t) => t.day_slot !== 'evening');
   const eveningToday = visibleTasks.filter((t) => t.day_slot === 'evening');
+
+  const activeFilterCount =
+    (areaFilter !== null ? 1 : 0) +
+    (componentFilter !== null ? 1 : 0) +
+    (tagFilter !== null ? 1 : 0) +
+    (ownerFilter !== 'all' ? 1 : 0) +
+    (sourceFilter !== 'all' ? 1 : 0);
+
+  const viewTitle = SIDEBAR_NAV.find((n) => n.key === view)?.label ?? 'Closed Tasks';
+  const viewCount = view === 'projects' ? projects.length : visibleTasks.length;
+
+  const lifeAreasSidebar = snap.areas.filter(
+    (a) => a.kind === 'life' && ((openCountsByArea[a.key] ?? 0) > 0 || areaFilter === a.key),
+  );
+  const workAreasSidebar = snap.areas.filter(
+    (a) => a.kind === 'work' && ((openCountsByArea[a.key] ?? 0) > 0 || areaFilter === a.key),
+  );
+
+  const syncDotClass =
+    snap.status === 'auth_required' || snap.status === 'error' || snap.extPush.failed > 0
+      ? 'dot-danger'
+      : snap.status === 'offline' || snap.outboxCount > 0 || snap.extPush.pending > 0
+        ? 'dot-warn'
+        : snap.status === 'syncing'
+          ? 'dot-sync'
+          : 'dot-ok';
 
   return (
     <div className="app-shell">
@@ -270,9 +612,11 @@ export function App() {
               ? `offline (${snap.outboxCount})`
               : snap.status === 'syncing'
                 ? 'syncing'
-                : snap.outboxCount > 0
-                  ? `queued (${snap.outboxCount})`
-                  : `#${snap.lastSeq}`}
+                : snap.extPush.failed > 0
+                  ? `gh err (${snap.extPush.failed})`
+                  : snap.outboxCount > 0
+                    ? `queued (${snap.outboxCount})`
+                    : `#${snap.lastSeq}`}
           </button>
         </div>
 
@@ -281,12 +625,16 @@ export function App() {
         </button>
 
         <nav className="nav-list" aria-label="Task views">
-          {NAV_ITEMS.map((item) => (
+          {SIDEBAR_NAV.map((item) => (
             <button
               key={item.key}
               type="button"
-              className={`nav-btn${view === item.key ? ' active' : ''}`}
-              onClick={() => setView(item.key)}
+              className={`nav-btn${view === item.key && !areaFilter ? ' active' : ''}`}
+              onClick={() => {
+                setView(item.key);
+                setAreaFilter(null);
+                setComponentFilter(null);
+              }}
             >
               <span>{item.label}</span>
               <span className="nav-count">{counts[item.key]}</span>
@@ -295,11 +643,77 @@ export function App() {
           <button
             type="button"
             className={`nav-btn${view === 'closed' ? ' active' : ''}`}
-            onClick={() => setView('closed')}
+            onClick={() => {
+              setView('closed');
+              setAreaFilter(null);
+              setComponentFilter(null);
+            }}
           >
             <span>Closed</span>
           </button>
         </nav>
+
+        {lifeAreasSidebar.length > 0 && (
+          <div className="sidebar-group">
+            <div className="sidebar-group-title">Life</div>
+            <div className="nav-list">
+              {lifeAreasSidebar.map((a) => (
+                <button
+                  key={a.key}
+                  type="button"
+                  className={`nav-btn${areaFilter === a.key ? ' active' : ''}`}
+                  onClick={() => {
+                    setAreaFilter(areaFilter === a.key ? null : a.key);
+                    setComponentFilter(null);
+                  }}
+                >
+                  <span>{a.label}</span>
+                  <span className="nav-count">{openCountsByArea[a.key] ?? 0}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {workAreasSidebar.length > 0 && (
+          <div className="sidebar-group">
+            <div className="sidebar-group-title">Work</div>
+            <div className="nav-list">
+              {workAreasSidebar.map((a) => (
+                <div key={a.key}>
+                  <button
+                    type="button"
+                    className={`nav-btn${areaFilter === a.key && !componentFilter ? ' active' : ''}`}
+                    onClick={() => {
+                      setAreaFilter(areaFilter === a.key ? null : a.key);
+                      setComponentFilter(null);
+                    }}
+                  >
+                    <span>{a.label}</span>
+                    <span className="nav-count">{openCountsByArea[a.key] ?? 0}</span>
+                  </button>
+                  {areaFilter === a.key && componentCounts.length > 0 && (
+                    <div className="sidebar-sublist">
+                      {componentCounts.map((c) => (
+                        <button
+                          key={c.name}
+                          type="button"
+                          className={`nav-btn nav-sub${componentFilter === c.name ? ' active' : ''}`}
+                          onClick={() =>
+                            setComponentFilter(componentFilter === c.name ? null : c.name)
+                          }
+                        >
+                          <span>{c.name}</span>
+                          <span className="nav-count">{c.count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="sidebar-footer">
           <button type="button" className="btn btn-sm" onClick={() => setTemplatesOpen(true)}>
@@ -309,63 +723,130 @@ export function App() {
             Command Palette (⌘K)
           </button>
           <button type="button" className="btn btn-sm" onClick={() => setSettingsOpen(true)}>
-            iPhone & Token Setup
+            Areas &amp; iPhone Setup
           </button>
         </div>
       </aside>
 
       <main className="main-pane">
         <header className="topbar">
-          <h1 className="topbar-title">
-            {NAV_ITEMS.find((n) => n.key === view)?.label ?? 'Closed Tasks'}
-          </h1>
-          <div className="topbar-actions">
-            <input
-              ref={searchRef}
-              className="search-input"
-              type="search"
-              placeholder="Filter (/)"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            <button type="button" className="btn btn-sm" onClick={() => setTemplatesOpen(true)}>
-              Templates
-            </button>
-            <button type="button" className="btn btn-sm" onClick={() => setPaletteOpen(true)}>
-              ⌘K
-            </button>
-            <button type="button" className="btn btn-sm" onClick={() => setSettingsOpen(true)}>
-              Sync
-            </button>
-          </div>
+          {mobileSearchOpen ? (
+            <div className="mobile-search-bar">
+              <input
+                ref={searchRef}
+                className="search-input"
+                type="search"
+                autoFocus
+                placeholder="Search title, #num, area:, tag:, is:github..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setSearch('');
+                  setMobileSearchOpen(false);
+                }}
+              >
+                Done
+              </button>
+            </div>
+          ) : (
+            <>
+              <h1 className="topbar-title">
+                {viewTitle} <span className="title-count">{viewCount}</span>
+              </h1>
+              <div className="topbar-actions">
+                <input
+                  ref={searchRef}
+                  className="search-input desktop-only"
+                  type="search"
+                  placeholder="Filter (/ or area:, tag:, is:github)"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm mobile-only"
+                  aria-label="Search tasks"
+                  onClick={() => setMobileSearchOpen(true)}
+                >
+                  Search
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm mobile-only"
+                  aria-label="Views and tools menu"
+                  onClick={() => setMoreOpen(true)}
+                >
+                  <span className={`status-dot ${syncDotClass}`} />
+                  ⋯
+                </button>
+              </div>
+            </>
+          )}
         </header>
 
-        <div className="filter-strip">
+        <div className="scope-strip">
+          <div className="segmented" role="group" aria-label="Scope">
+            {(['all', 'life', 'work'] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                className={`seg-btn${scope === s ? ' active' : ''}`}
+                onClick={() => setScopeForView(s)}
+              >
+                {s === 'all' ? 'All' : s === 'life' ? 'Life' : 'Work'}
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
-            className={`chip${areaFilter === 'all' ? ' active' : ''}`}
-            onClick={() => setAreaFilter('all')}
+            className={`btn btn-sm${activeFilterCount > 0 ? ' btn-primary' : ''}`}
+            onClick={() => setFiltersOpen(true)}
           >
-            All areas
-          </button>
-          {areas.map((a) => (
-            <button
-              key={a}
-              type="button"
-              className={`chip${areaFilter === a ? ' active' : ''}`}
-              onClick={() => setAreaFilter(a)}
-            >
-              {a}
-            </button>
-          ))}
-          <button
-            type="button"
-            className={`chip${sourceFilter === 'github' ? ' active' : ''}`}
-            onClick={() => setSourceFilter(sourceFilter === 'github' ? 'all' : 'github')}
-          >
-            GitHub only
+            Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
           </button>
         </div>
+
+        {activeFilterCount > 0 && (
+          <div className="active-filters-scroll">
+            {areaFilter && (
+              <button
+                type="button"
+                className="chip active"
+                onClick={() => {
+                  setAreaFilter(null);
+                  setComponentFilter(null);
+                }}
+              >
+                area:{areaFilter} ×
+              </button>
+            )}
+            {componentFilter && (
+              <button type="button" className="chip active" onClick={() => setComponentFilter(null)}>
+                {componentFilter} ×
+              </button>
+            )}
+            {tagFilter && (
+              <button type="button" className="chip active" onClick={() => setTagFilter(null)}>
+                #{tagFilter} ×
+              </button>
+            )}
+            {ownerFilter !== 'all' && (
+              <button type="button" className="chip active" onClick={() => setOwnerFilter('all')}>
+                owner:{ownerFilter} ×
+              </button>
+            )}
+            {sourceFilter !== 'all' && (
+              <button type="button" className="chip active" onClick={() => setSourceFilter('all')}>
+                source:{sourceFilter} ×
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="content">
           {snap.status === 'auth_required' && (
@@ -381,6 +862,16 @@ export function App() {
               <span>{snap.errorMessage}</span>
               <button type="button" className="btn btn-sm" onClick={() => void engine.syncNow()}>
                 Retry
+              </button>
+            </div>
+          )}
+          {snap.extPush.failed > 0 && (
+            <div className="banner warn">
+              <span>
+                GitHub push retry queued ({snap.extPush.failed}): {snap.extPush.last_error}
+              </span>
+              <button type="button" className="btn btn-sm" onClick={() => void engine.syncGitHub()}>
+                Retry Push
               </button>
             </div>
           )}
@@ -409,7 +900,7 @@ export function App() {
           ) : view === 'errands' ? (
             <>
               <div className="banner">
-                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <div className="chip-wrap">
                   <button
                     type="button"
                     className={`chip${hideDoneSteps ? ' active' : ''}`}
@@ -436,13 +927,17 @@ export function App() {
                   return (
                     <div key={task.id} className="errand-card">
                       <div className="dialog-header">
-                        <strong style={{ cursor: 'pointer' }} onClick={() => setSelectedTaskId(task.id)}>
+                        <button
+                          type="button"
+                          className="errand-title-btn"
+                          onClick={() => setSelectedTaskId(task.id)}
+                        >
                           #{task.num} {task.title}
-                        </strong>
+                        </button>
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => void engine.completeTask(task.id, { status: 'done' })}
+                          onClick={() => handleCompleteWithUndo(task)}
                         >
                           Done
                         </button>
@@ -472,35 +967,27 @@ export function App() {
                   );
                 })
               ) : (
-                <div className="empty-state">No active errands or checklist tasks.</div>
+                <div className="empty-state">No active errands or lists.</div>
               )}
             </>
           ) : view === 'projects' ? (
             projects.length > 0 ? (
               projects.map(({ parent, children, doneCount }) => {
-                const q = search.trim().toLowerCase();
-                const filteredChildren = children.filter((c) => {
-                  if (areaFilter !== 'all' && c.area !== areaFilter) return false;
-                  if (
-                    q &&
-                    !c.title.toLowerCase().includes(q) &&
-                    !c.notes.toLowerCase().includes(q)
-                  ) {
-                    return false;
-                  }
-                  return true;
-                });
                 const isCollapsed = Boolean(collapsedProjects[parent.id]);
                 const pct = children.length > 0 ? Math.round((doneCount / children.length) * 100) : 0;
-                const activeChildren = filteredChildren.filter((c) => !TERMINAL_STATUSES.has(c.status));
-                const closedChildren = filteredChildren.filter((c) => TERMINAL_STATUSES.has(c.status));
+                const activeChildren = children.filter((c) => !TERMINAL_STATUSES.has(c.status));
+                const closedChildren = children.filter((c) => TERMINAL_STATUSES.has(c.status));
                 return (
                   <div key={parent.id} className="project-card">
                     <div className="dialog-header">
                       <div>
-                        <strong style={{ cursor: 'pointer' }} onClick={() => setSelectedTaskId(parent.id)}>
+                        <button
+                          type="button"
+                          className="errand-title-btn"
+                          onClick={() => setSelectedTaskId(parent.id)}
+                        >
                           #{parent.num} {parent.title}
-                        </strong>
+                        </button>
                         <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
                           {doneCount}/{children.length} done ({pct}%) · {activeChildren.length} open
                         </div>
@@ -537,7 +1024,7 @@ export function App() {
                 );
               })
             ) : (
-              <div className="empty-state">No parent projects with subtasks yet.</div>
+              <div className="empty-state">No active parent projects match filters.</div>
             )
           ) : view === 'waiting' ? (
             <>
@@ -568,37 +1055,73 @@ export function App() {
           ) : visibleTasks.length > 0 ? (
             <div className="task-list">{visibleTasks.map(renderTaskRow)}</div>
           ) : (
-            <div className="empty-state">No tasks in this view.</div>
+            <div className="empty-state">No tasks match in this view.</div>
           )}
         </div>
       </main>
 
-      <button
-        type="button"
-        className="fab"
-        aria-label="New task"
-        onClick={() => setCaptureOpen(true)}
-      >
-        +
-      </button>
+      {pendingUndo && (
+        <div className="undo-toast" role="status" aria-live="polite">
+          <span>{pendingUndo.label}</span>
+          <button type="button" className="btn btn-primary btn-sm" onClick={triggerUndo}>
+            Undo
+          </button>
+        </div>
+      )}
 
       <nav className="mobile-nav" aria-label="Mobile navigation">
-        {NAV_ITEMS.map((item) => (
-          <button
-            key={item.key}
-            type="button"
-            className={`mobile-nav-btn${view === item.key ? ' active' : ''}`}
-            onClick={() => setView(item.key)}
-          >
-            <span>{item.short}</span>
-            <span className="nav-count">{counts[item.key]}</span>
-          </button>
-        ))}
+        <button
+          type="button"
+          className={`mobile-nav-btn${view === 'inbox' ? ' active' : ''}`}
+          onClick={() => setView('inbox')}
+        >
+          <span>Inbox</span>
+          {counts.inbox > 0 && <span className="nav-count">{counts.inbox}</span>}
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn${view === 'today' ? ' active' : ''}`}
+          onClick={() => setView('today')}
+        >
+          <span>Today</span>
+          <span className="nav-count">{counts.today}</span>
+        </button>
+        <button
+          type="button"
+          className="mobile-capture-btn"
+          aria-label="New task"
+          onClick={() => setCaptureOpen(true)}
+        >
+          +
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn${view === 'errands' ? ' active' : ''}`}
+          onClick={() => setView('errands')}
+        >
+          <span>Lists</span>
+          {counts.errands > 0 && <span className="nav-count">{counts.errands}</span>}
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn${
+            view === 'ready' || view === 'waiting' || view === 'projects' || view === 'closed'
+              ? ' active'
+              : ''
+          }`}
+          onClick={() => setMoreOpen(true)}
+        >
+          <span>More</span>
+          {counts.waitingNeedsHuman > 0 && (
+            <span className="nav-count">{counts.waitingNeedsHuman}</span>
+          )}
+        </button>
       </nav>
 
       <CaptureModal
         open={captureOpen}
-        defaultArea={areaFilter === 'all' ? 'inbox' : areaFilter}
+        areas={snap.areas}
+        defaultArea={areaFilter}
         onClose={() => setCaptureOpen(false)}
         onQuickCapture={(text, url) => engine.captureQuick(text, url)}
         onCreateStructured={async (input) => {
@@ -608,10 +1131,23 @@ export function App() {
 
       <TaskModal
         task={selectedTask}
+        areas={snap.areas}
         onClose={() => setSelectedTaskId(null)}
         onOpenEmail={(link) => setEmailLink(link)}
         onSave={(id, patch) => engine.updateTask(id, patch)}
-        onComplete={(id, st) => engine.completeTask(id, { status: st })}
+        onComplete={(id, st) => {
+          const target = snap.tasks.find((t) => t.id === id);
+          if (target && st === 'done') {
+            handleCompleteWithUndo(target);
+            return Promise.resolve();
+          }
+          if (target && st === 'wont_do') {
+            handleSkipRequest(target);
+            return Promise.resolve();
+          }
+          return engine.completeTask(id, { status: st });
+        }}
+        onReopen={(id) => engine.reopenTask(id)}
         onHandoff={(id, to, reason) => engine.handoffTask(id, { to, reason })}
         onToggleChecklist={(id, item) => engine.toggleChecklistItem(id, item)}
         onAddChecklist={(id, label) => engine.addChecklistItem(id, label)}
@@ -627,6 +1163,8 @@ export function App() {
 
       <SettingsModal
         open={settingsOpen}
+        areas={snap.areas}
+        extPush={snap.extPush}
         syncStatus={snap.status}
         lastSeq={snap.lastSeq}
         outboxCount={snap.outboxCount}
@@ -634,6 +1172,7 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         onSaveToken={(tok) => engine.setBearerToken(tok)}
         onCreateShortcutToken={(label) => engine.createShortcutToken(label)}
+        onCreateArea={(input) => engine.upsertArea(input)}
         onSyncNow={() => engine.syncNow()}
         onSyncGitHub={() => engine.syncGitHub()}
         onVerifyGmail={() => engine.verifyGmail()}
@@ -650,6 +1189,62 @@ export function App() {
         link={emailLink}
         bearerToken={snap.bearerToken}
         onClose={() => setEmailLink(null)}
+      />
+
+      <FiltersModal
+        open={filtersOpen}
+        scope={scope}
+        areaFilter={areaFilter}
+        componentFilter={componentFilter}
+        tagFilter={tagFilter}
+        ownerFilter={ownerFilter}
+        sourceFilter={sourceFilter}
+        areas={snap.areas}
+        openCountsByArea={openCountsByArea}
+        components={componentCounts}
+        tags={tagCounts}
+        onChangeScope={setScopeForView}
+        onChangeArea={setAreaFilter}
+        onChangeComponent={setComponentFilter}
+        onChangeTag={setTagFilter}
+        onChangeOwner={setOwnerFilter}
+        onChangeSource={setSourceFilter}
+        onReset={() => {
+          setScopeForView('all');
+          setAreaFilter(null);
+          setComponentFilter(null);
+          setTagFilter(null);
+          setOwnerFilter('all');
+          setSourceFilter('all');
+        }}
+        onClose={() => setFiltersOpen(false)}
+      />
+
+      <MoreModal
+        open={moreOpen}
+        waitingBadge={counts.waitingNeedsHuman}
+        projectsCount={counts.projects}
+        syncStatus={snap.status}
+        lastSeq={snap.lastSeq}
+        outboxCount={snap.outboxCount}
+        extPush={snap.extPush}
+        onSelectView={(v) => setView(v)}
+        onOpenTemplates={() => setTemplatesOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onSyncNow={() => void engine.syncNow()}
+        onSyncGitHub={() => void engine.syncGitHub()}
+        onClose={() => setMoreOpen(false)}
+      />
+
+      <SkipModal
+        task={skipTarget}
+        onConfirm={(task, reason) =>
+          scheduleUndoAction(task, `Closing ${task.external_ref ?? `#${task.num}`} (${reason})`, () =>
+            engine.completeTask(task.id, { status: 'wont_do', close_reason: reason }),
+          )
+        }
+        onClose={() => setSkipTarget(null)}
       />
     </div>
   );

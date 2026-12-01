@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import type { SyncStatus } from '../sync/engine.ts';
+import type { AreaKind, AreaRecord } from '../../../src/shared/types.ts';
+import type { ExtPushSummary, SyncStatus } from '../sync/engine.ts';
 
 interface SettingsModalProps {
   open: boolean;
+  areas: AreaRecord[];
+  extPush: ExtPushSummary;
   syncStatus: SyncStatus;
   lastSeq: number;
   outboxCount: number;
@@ -10,6 +13,7 @@ interface SettingsModalProps {
   onClose: () => void;
   onSaveToken: (token: string) => Promise<void>;
   onCreateShortcutToken: (label: string) => Promise<{ id: string; token: string }>;
+  onCreateArea: (input: { key: string; label: string; kind: AreaKind }) => Promise<AreaRecord>;
   onSyncNow: () => Promise<void>;
   onSyncGitHub: () => Promise<{ created: number; updated: number; unchanged: number }>;
   onVerifyGmail: () => Promise<{ checked_rules: number; matched: number }>;
@@ -17,6 +21,8 @@ interface SettingsModalProps {
 
 export function SettingsModal({
   open,
+  areas,
+  extPush,
   syncStatus,
   lastSeq,
   outboxCount,
@@ -24,6 +30,7 @@ export function SettingsModal({
   onClose,
   onSaveToken,
   onCreateShortcutToken,
+  onCreateArea,
   onSyncNow,
   onSyncGitHub,
   onVerifyGmail,
@@ -31,6 +38,9 @@ export function SettingsModal({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [tokenInput, setTokenInput] = useState(bearerToken);
   const [shortcutToken, setShortcutToken] = useState<string | null>(null);
+  const [newAreaKey, setNewAreaKey] = useState('');
+  const [newAreaLabel, setNewAreaLabel] = useState('');
+  const [newAreaKind, setNewAreaKind] = useState<AreaKind>('life');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -73,6 +83,8 @@ export function SettingsModal({
         <div className="banner">
           <div>
             <strong>Status:</strong> {syncStatus} · Seq #{lastSeq} · Queued offline: {outboxCount}
+            {extPush.pending > 0 ? ` · GH push queued: ${extPush.pending}` : ''}
+            {extPush.failed > 0 ? ` · GH failed: ${extPush.failed}` : ''}
           </div>
           <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
             <button type="button" className="btn btn-sm" onClick={() => void onSyncNow()}>
@@ -183,6 +195,60 @@ export function SettingsModal({
             </pre>
           )}
           {statusMsg && <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--accent)' }}>{statusMsg}</p>}
+        </div>
+
+        <div className="field">
+          <label>Controlled Areas ({areas.length})</label>
+          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+            {areas.map((a) => (
+              <span key={a.key} className="badge">
+                {a.label} ({a.kind})
+              </span>
+            ))}
+          </div>
+          <div style={{ display: 'flex', gap: '0.4rem', marginBlockStart: '0.4rem', flexWrap: 'wrap' }}>
+            <input
+              placeholder="key (e.g. boat)"
+              value={newAreaKey}
+              onChange={(e) => setNewAreaKey(e.target.value)}
+              style={{ flex: '1 1 110px' }}
+            />
+            <input
+              placeholder="Label (e.g. Boat)"
+              value={newAreaLabel}
+              onChange={(e) => setNewAreaLabel(e.target.value)}
+              style={{ flex: '1 1 130px' }}
+            />
+            <select
+              value={newAreaKind}
+              onChange={(e) => setNewAreaKind(e.target.value as AreaKind)}
+              style={{ flex: '0 0 90px' }}
+            >
+              <option value="life">life</option>
+              <option value="work">work</option>
+            </select>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={async () => {
+                if (!newAreaKey.trim() || !newAreaLabel.trim()) return;
+                try {
+                  await onCreateArea({
+                    key: newAreaKey.trim(),
+                    label: newAreaLabel.trim(),
+                    kind: newAreaKind,
+                  });
+                  setNewAreaKey('');
+                  setNewAreaLabel('');
+                  setStatusMsg('Area added.');
+                } catch (err) {
+                  setStatusMsg(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            >
+              Add Area
+            </button>
+          </div>
         </div>
       </div>
     </dialog>

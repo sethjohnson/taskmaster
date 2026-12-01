@@ -82,8 +82,9 @@ function formatTaskLine(t: TaskView): string {
       ? ` [${t.checklist.filter((c) => c.checked).length}/${t.checklist.length}]`
       : '';
   const assignee = t.assignee ? ` @${t.assignee}` : '';
+  const areaTag = t.area ? (t.component ? `${t.area}/${t.component}` : t.area) : 'inbox';
   const dateStr = dates.length > 0 ? ` (${dates.join(' ')})` : '';
-  return `#${t.num} [${t.status}] (${t.area}) ${t.title}${chk}${assignee}${dateStr}`;
+  return `#${t.num} [${t.status}] (${areaTag}) ${t.title}${chk}${assignee}${dateStr}`;
 }
 
 function printHelp(): void {
