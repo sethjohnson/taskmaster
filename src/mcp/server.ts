@@ -83,6 +83,9 @@ const TOOLS = [
         done_when: { type: 'string' },
         checklist: { type: 'array', items: { type: 'string' } },
         url: { type: 'string' },
+        session_id: { type: 'string', description: 'Optional Antigravity/OpenACP session ID to auto-link its Discord thread (defaults to current session).' },
+        discord_thread_id: { type: 'string', description: 'Optional Discord thread ID to attach.' },
+        no_discord: { type: 'boolean', description: 'Set true to skip auto-linking the active Discord thread.' },
       },
     },
   },
@@ -187,11 +190,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const ref = encodeURIComponent(String(args.ref));
       result = await tmApi('GET', `/api/tasks/${ref}`);
     } else if (name === 'tm_capture') {
+      const autoSessionId =
+        args.no_discord === true
+          ? undefined
+          : (args.session_id ?? process.env.ANTIGRAVITY_CONVERSATION_ID);
       if (args.text && !args.title) {
         result = await tmApi('POST', '/api/capture', {
           text: args.text,
           url: args.url,
           area: args.area,
+          session_id: autoSessionId,
+          discord_thread_id: args.discord_thread_id,
+          no_discord: args.no_discord,
         });
       } else {
         result = await tmApi('POST', '/api/tasks', {
@@ -205,13 +215,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           done_when: args.done_when,
           checklist: args.checklist,
           links: args.url ? [{ label: 'Source', url: String(args.url), kind: 'url' }] : undefined,
+          session_id: autoSessionId,
+          discord_thread_id: args.discord_thread_id,
+          no_discord: args.no_discord,
         });
       }
     } else if (name === 'tm_claim') {
       const ref = encodeURIComponent(String(args.ref));
       result = await tmApi('POST', `/api/tasks/${ref}/claim`, {
         agent_id: args.agent_id,
-        session_id: args.session_id,
+        session_id: args.session_id ?? process.env.ANTIGRAVITY_CONVERSATION_ID,
         workspace: args.workspace,
         branch: args.branch,
         ttl_seconds: args.ttl_seconds,

@@ -7,7 +7,7 @@ import {
   type TaskLink,
   type TaskView,
 } from '../../src/shared/types.ts';
-import { CaptureModal } from './components/CaptureModal.tsx';
+import { CaptureModal, type CaptureDiscordChoice } from './components/CaptureModal.tsx';
 import { CommandPalette, type PaletteAction } from './components/CommandPalette.tsx';
 import { DiscordModal } from './components/DiscordModal.tsx';
 import { EmailReaderModal } from './components/EmailReaderModal.tsx';
@@ -629,6 +629,26 @@ export function App() {
     () => (discordTaskId ? snap.tasks.find((t) => t.id === discordTaskId) ?? null : null),
     [discordTaskId, snap.tasks],
   );
+
+  async function applyCaptureDiscordChoice(taskId: string, choice?: CaptureDiscordChoice) {
+    if (!choice || choice.mode === 'none') return;
+    if (choice.mode === 'start') {
+      await engine.startDiscordConversation(taskId, {
+        profile: choice.profile,
+        workspace: choice.workspace,
+      });
+      setDiscordTaskId(taskId);
+      return;
+    }
+    if (choice.mode === 'link') {
+      await engine.linkDiscordSession(taskId, {
+        session_id: choice.session.sessionId,
+        thread_id: choice.session.existingThreadId ?? undefined,
+        thread_url: choice.session.threadUrl ?? undefined,
+      });
+      setDiscordTaskId(taskId);
+    }
+  }
 
   const renderTaskRow = (task: TaskView) => {
     const isPendingRemote = Boolean(pendingRemoteClose[task.id]);
@@ -1263,10 +1283,15 @@ export function App() {
         open={captureOpen}
         areas={snap.areas}
         defaultArea={areaFilter}
+        engine={engine}
         onClose={() => setCaptureOpen(false)}
-        onQuickCapture={(text, url) => engine.captureQuick(text, url)}
-        onCreateStructured={async (input) => {
-          await engine.createTask(input);
+        onQuickCapture={async (text, url, discord) => {
+          const created = await engine.captureQuick(text, url);
+          await applyCaptureDiscordChoice(created.id, discord);
+        }}
+        onCreateStructured={async (input, discord) => {
+          const created = await engine.createTask(input);
+          await applyCaptureDiscordChoice(created.id, discord);
         }}
       />
 

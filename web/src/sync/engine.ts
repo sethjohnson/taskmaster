@@ -420,7 +420,7 @@ export class SyncEngine {
     return this.tasksMap.get(localId) ?? optimistic;
   }
 
-  async captureQuick(text: string, url?: string): Promise<void> {
+  async captureQuick(text: string, url?: string): Promise<TaskView> {
     const clientMutationId = makeClientId('mut');
     const nowIso = new Date().toISOString();
     const tempId = makeClientId('tm');
@@ -470,17 +470,10 @@ export class SyncEngine {
       client_mutation_id: clientMutationId,
       method: 'POST',
       route: '/api/capture',
-      body: { text, url, client_mutation_id: clientMutationId },
+      body: { id: tempId, text, url, client_mutation_id: clientMutationId },
       created_at: nowIso,
     });
-    if (this.status === 'idle') {
-      const stillTemp = this.tasksMap.get(tempId);
-      if (stillTemp && stillTemp.created_at === nowIso) {
-        this.tasksMap.delete(tempId);
-        await idbDeleteTask(tempId);
-        this.emit();
-      }
-    }
+    return this.tasksMap.get(tempId) ?? optimistic;
   }
 
   async updateTask(taskId: string, patch: UpdateTaskInput): Promise<void> {

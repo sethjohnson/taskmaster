@@ -1484,6 +1484,8 @@ export class TaskStore {
           ownerType = 'agent';
         } else if (val === 'list') {
           isList = true;
+        } else if (val === 'discord') {
+          // Handled by caller/UI to link or start a Discord thread
         } else {
           tags.push(val);
         }

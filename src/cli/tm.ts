@@ -125,6 +125,7 @@ async function main(): Promise<void> {
 
   if (cmd === 'add') {
     const title = pos.join(' ');
+    const noDiscord = Boolean(flags['no-discord']);
     const data = await api<{ task: TaskView }>('POST', '/api/tasks', {
       title,
       area: asString(flags.area) ?? 'inbox',
@@ -138,6 +139,9 @@ async function main(): Promise<void> {
       rrule: asString(flags.rrule),
       done_when: asString(flags['done-when']),
       checklist: asStringList(flags.check),
+      session_id: noDiscord ? undefined : (asString(flags.session) ?? process.env.ANTIGRAVITY_CONVERSATION_ID),
+      discord_thread_id: asString(flags.thread),
+      no_discord: noDiscord,
     });
     console.log(jsonOut ? JSON.stringify(data.task, null, 2) : `Created ${formatTaskLine(data.task)}`);
     return;
@@ -145,9 +149,13 @@ async function main(): Promise<void> {
 
   if (cmd === 'capture') {
     const text = pos.join(' ');
+    const noDiscord = Boolean(flags['no-discord']);
     const data = await api<{ task: TaskView }>('POST', '/api/capture', {
       text,
       url: asString(flags.url),
+      session_id: noDiscord ? undefined : (asString(flags.session) ?? process.env.ANTIGRAVITY_CONVERSATION_ID),
+      discord_thread_id: asString(flags.thread),
+      no_discord: noDiscord,
     });
     console.log(jsonOut ? JSON.stringify(data.task, null, 2) : `Captured ${formatTaskLine(data.task)}`);
     return;

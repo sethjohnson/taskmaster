@@ -13,6 +13,7 @@ import {
 import {
   linkDiscordSessionToTask,
   listDiscordSessions,
+  resolveDiscordLinkForContext,
   startDiscordSessionForTask,
   unlinkDiscordLinkFromTask,
   type DiscordSessionDeps,
@@ -46,6 +47,7 @@ import type {
   HandoffInput,
   ListFilter,
   OwnerType,
+  TaskLink,
   TemplateItemSpec,
   UpdateTaskInput,
 } from '../shared/types.ts';
@@ -296,26 +298,70 @@ export function createApp(options: AppOptions): {
       }
 
       if (method === 'POST' && pathname === '/api/tasks') {
-        const body = await readJsonBody<CreateTaskInput>(req);
-        const created = store.createTask({ ...body, actor: body.actor ?? auth.actor });
+        const body = await readJsonBody<
+          CreateTaskInput & {
+            session_id?: string;
+            discord_thread_id?: string;
+            discord_thread_url?: string;
+            no_discord?: boolean;
+          }
+        >(req);
+        let links = body.links ? [...body.links] : [];
+        const hasDiscord = links.some(
+          (l) => l.kind === 'discord' || /discord(?:app)?\.com\/channels\//i.test(l.url),
+        );
+        if (!body.no_discord && !hasDiscord && (body.session_id || body.discord_thread_id || body.discord_thread_url)) {
+          const resolvedLink = await resolveDiscordLinkForContext(
+            {
+              sessionId: body.session_id,
+              discordThreadId: body.discord_thread_id,
+              discordThreadUrl: body.discord_thread_url,
+            },
+            options.discordDeps,
+          );
+          if (resolvedLink) {
+            links = [resolvedLink, ...links];
+          }
+        }
+        const created = store.createTask({ ...body, links, actor: body.actor ?? auth.actor });
         sendJson(res, 201, { task: created });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/capture') {
         const body = await readJsonBody<{
+          id?: string;
           text?: string;
           title?: string;
           url?: string;
           area?: string;
           client_mutation_id?: string;
+          session_id?: string;
+          discord_thread_id?: string;
+          discord_thread_url?: string;
+          no_discord?: boolean;
         }>(req);
         const baseInput = body.text
           ? store.parseQuickCapture(body.text)
           : { title: body.title ?? '', area: body.area ?? 'inbox', status: 'triage' as const };
+        if (body.id) baseInput.id = body.id;
         if (body.area && !baseInput.area) baseInput.area = body.area;
-        if (body.url) {
-          baseInput.links = [{ label: 'Source', url: body.url, kind: 'url' }];
+        const links: TaskLink[] = body.url ? [{ label: 'Source', url: body.url, kind: 'url' }] : [];
+        if (!body.no_discord && (body.session_id || body.discord_thread_id || body.discord_thread_url)) {
+          const resolvedLink = await resolveDiscordLinkForContext(
+            {
+              sessionId: body.session_id,
+              discordThreadId: body.discord_thread_id,
+              discordThreadUrl: body.discord_thread_url,
+            },
+            options.discordDeps,
+          );
+          if (resolvedLink) {
+            links.unshift(resolvedLink);
+          }
+        }
+        if (links.length > 0) {
+          baseInput.links = links;
         }
         const created = store.createTask({
           ...baseInput,

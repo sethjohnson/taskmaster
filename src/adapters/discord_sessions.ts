@@ -547,3 +547,52 @@ export function unlinkDiscordLinkFromTask(
     reason: 'Unlinked Discord thread',
   });
 }
+
+export async function resolveDiscordLinkForContext(
+  context: {
+    sessionId?: string | null;
+    discordThreadId?: string | null;
+    discordThreadUrl?: string | null;
+  },
+  deps: DiscordSessionDeps = {},
+): Promise<TaskLink | null> {
+  if (context.discordThreadUrl?.trim()) {
+    return {
+      label: 'Open in Discord',
+      url: context.discordThreadUrl.trim(),
+      kind: 'discord',
+    };
+  }
+
+  const guildId = resolveDiscordGuildId(deps.guildId);
+  if (context.discordThreadId?.trim()) {
+    return {
+      label: 'Open in Discord',
+      url: buildDiscordThreadUrl(guildId, context.discordThreadId.trim()),
+      kind: 'discord',
+    };
+  }
+
+  const sid = context.sessionId?.trim();
+  if (!sid) return null;
+
+  try {
+    const callDaemon = deps.callDaemon ?? ((p, t) => callSessionPickerSocket(p, t));
+    const listRes = await callDaemon(
+      { action: 'list', source: 'all', search: sid, limit: 10 },
+      2000,
+    );
+    if (!listRes.ok || !Array.isArray(listRes.sessions)) return null;
+    const match = (listRes.sessions as OpenAcpSessionItem[]).find(
+      (s) => s.sessionId === sid || s.sessionId.startsWith(sid),
+    );
+    if (!match?.existingThreadId) return null;
+    return {
+      label: 'Open in Discord',
+      url: buildDiscordThreadUrl(guildId, match.existingThreadId),
+      kind: 'discord',
+    };
+  } catch {
+    return null;
+  }
+}

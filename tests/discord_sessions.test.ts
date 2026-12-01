@@ -269,6 +269,27 @@ test('Discord session API routes list, start, link (resume), and unlink threads 
     };
     assert.equal(unlinkJson.task.links.length, 1);
     assert.equal(unlinkJson.task.links[0].url, startJson.threadUrl);
+
+    // 5. Auto-link active session Discord thread on /api/capture and /api/tasks + @discord parsing
+    const autoCapRes = await fetch(`${baseUrl}/api/capture`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        text: 'Order LEGO batteries #move @today @discord',
+        session_id: 'abc-123',
+      }),
+    });
+    assert.equal(autoCapRes.status, 201);
+    const autoCapJson = (await autoCapRes.json()) as {
+      task: { title: string; tags: string[]; links: Array<{ kind?: string; url: string }> };
+    };
+    assert.equal(autoCapJson.task.title, 'Order LEGO batteries');
+    assert.equal(autoCapJson.task.tags.includes('discord'), false);
+    assert.equal(autoCapJson.task.links[0].kind, 'discord');
+    assert.equal(
+      autoCapJson.task.links[0].url,
+      'https://discord.com/channels/1000000000000000001/1577000111222',
+    );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
