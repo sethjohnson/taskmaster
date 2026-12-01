@@ -737,12 +737,46 @@ body {
   overflow: auto;
 }
 
+.email-dialog {
+  inline-size: min(860px, calc(100vw - 1.5rem));
+  block-size: min(88dvb, 860px);
+  max-block-size: 92dvb;
+  overflow: hidden;
+}
+
+.email-dialog-inner {
+  padding: 0;
+  gap: 0;
+  block-size: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.email-dialog-top {
+  padding: 0.85rem 0.95rem 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  border-block-end: 1px solid var(--border);
+  flex: none;
+}
+
+.email-text-scroll {
+  padding: 0.85rem 0.95rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  overflow: auto;
+  flex: 1 1 auto;
+  min-block-size: 0;
+}
+
 .email-html-frame {
   display: block;
   inline-size: 100%;
-  block-size: min(56dvb, 520px);
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  border: none;
   background: #ffffff;
 }
 
@@ -860,6 +894,25 @@ dialog::backdrop {
     max-inline-size: 100vw;
     border-end-start-radius: 0;
     border-end-end-radius: 0;
+    padding-block-end: env(safe-area-inset-bottom);
+  }
+
+  dialog.email-dialog {
+    margin: 0;
+    inline-size: 100vw;
+    max-inline-size: 100vw;
+    block-size: 100dvb;
+    max-block-size: 100dvb;
+    border: none;
+    border-radius: 0;
+  }
+
+  .email-dialog-top {
+    padding-block-start: calc(0.75rem + env(safe-area-inset-top));
+    padding-inline: 0.8rem;
+  }
+
+  .email-dialog-inner {
     padding-block-end: env(safe-area-inset-bottom);
   }
 

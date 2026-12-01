@@ -98,11 +98,12 @@ export function sanitizeEmailHtml(rawHtml: string): string {
   const stripped = rawHtml
     .replace(/<script[\s\S]*?<\/script>/gi, '')
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  const baseTag = '<base target="_blank" rel="noreferrer">';
+  const injectHead =
+    '<base target="_blank" rel="noreferrer"><style>html,body{margin:0!important;padding:0!important;max-width:100%!important;overflow-x:hidden!important;}table{max-width:100%!important;}</style>';
   if (/<head[^>]*>/i.test(stripped)) {
-    return stripped.replace(/<head([^>]*)>/i, `<head$1>${baseTag}`);
+    return stripped.replace(/<head([^>]*)>/i, `<head$1>${injectHead}`);
   }
-  return `${baseTag}${stripped}`;
+  return `${injectHead}${stripped}`;
 }
 
 export function extractLinksFromMessage(bodyText: string, bodyHtml?: string): GmailExtractedLink[] {
