@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { getGmailApiPath } from '../server/config.ts';
 
 export interface GmailPreviewMessageMeta {
   id: string;
@@ -42,8 +43,6 @@ export interface GmailReaderDeps {
     }
   >;
 }
-
-const GMAIL_API_PATH = '/path/to/gmail-api.js';
 
 export function parseGmailUrlToQuery(urlOrQuery: string): string {
   const trimmed = urlOrQuery.trim();
@@ -155,10 +154,15 @@ export function extractLinksFromMessage(bodyText: string, bodyHtml?: string): Gm
 }
 
 export async function loadDefaultGmailDeps(): Promise<GmailReaderDeps> {
-  if (!fs.existsSync(GMAIL_API_PATH)) {
-    throw new Error(`Gmail API module not found at ${GMAIL_API_PATH}`);
+  const apiPath = getGmailApiPath();
+  if (!apiPath || !fs.existsSync(apiPath)) {
+    throw new Error(
+      apiPath
+        ? `Gmail API module not found at ${apiPath}`
+        : 'TASKMASTER_GMAIL_API_PATH is not configured',
+    );
   }
-  const mod = (await import(pathToFileURL(GMAIL_API_PATH).href)) as GmailReaderDeps;
+  const mod = (await import(pathToFileURL(apiPath).href)) as GmailReaderDeps;
   return mod;
 }
 

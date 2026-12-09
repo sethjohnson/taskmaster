@@ -8,7 +8,13 @@ import { TERMINAL_STATUSES, type TaskView } from '../shared/types.ts';
 const execFileAsync = promisify(execFile);
 
 export interface AlertPayload {
-  kind: 'waiting_on_human' | 'in_review' | 'lease_expired' | 'deadline_due';
+  kind:
+    | 'waiting_on_human'
+    | 'in_review'
+    | 'lease_expired'
+    | 'deadline_due'
+    | 'auto_check_timed_out'
+    | 'auto_check_confirmed';
   task: TaskView;
   title: string;
   message: string;
@@ -128,6 +134,30 @@ export class AlertRouter {
       message: `${task.title} returned to ready`,
       priority: 'default',
       tags: ['hourglass'],
+      pingDiscord: false,
+    });
+  }
+
+  async onAutoCheckTimedOut(task: TaskView, stepLabel: string, timeoutHours: number): Promise<void> {
+    await this.notify({
+      kind: 'auto_check_timed_out',
+      task,
+      title: `Task #${task.num} reawakened (${timeoutHours}h timeout)`,
+      message: `${task.title} — no confirmation arrived for "${stepLabel}". Added investigation step.`,
+      priority: 'high',
+      tags: ['warning', 'alarm_clock'],
+      pingDiscord: true,
+    });
+  }
+
+  async onAutoCheckConfirmed(task: TaskView, subject: string): Promise<void> {
+    await this.notify({
+      kind: 'auto_check_confirmed',
+      task,
+      title: `Task #${task.num} auto-confirmed done`,
+      message: `${task.title} — matched Gmail "${subject}"`,
+      priority: 'default',
+      tags: ['white_check_mark', 'email'],
       pingDiscord: false,
     });
   }

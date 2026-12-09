@@ -11,6 +11,10 @@ import {
   readRequestBody,
 } from '@seth/pwa-kit/http';
 import {
+  syncGoogleCalendar,
+  type CalendarClientDeps,
+} from '../adapters/calendar.ts';
+import {
   linkDiscordSessionToTask,
   listDiscordSessions,
   resolveDiscordLinkForContext,
@@ -25,12 +29,15 @@ import {
 } from '../adapters/github.ts';
 import { fetchGmailPreview, type GmailReaderDeps } from '../adapters/gmail.ts';
 import { importChecklistMarkdown } from '../adapters/importer.ts';
+import type { MonarchReaderDeps } from '../adapters/monarch.ts';
+import { getGithubRepos } from './config.ts';
 import {
   createTemplate,
   deleteTemplate,
   instantiateTemplate,
   listTemplates,
 } from '../adapters/templates.ts';
+import { draftUnpackPlan, type UnpackDrafterFn } from '../adapters/unpack.ts';
 import {
   createVerificationRule,
   deleteVerificationRule,
@@ -41,14 +48,21 @@ import {
 } from '../adapters/verifier.ts';
 import { StoreError, type TaskStore } from '../db/store.ts';
 import type {
+  CalendarEventDiscrepancy,
+  ChecklistAutoCheck,
   ClaimTaskInput,
   CompleteTaskInput,
   CreateTaskInput,
+  FoldBackInput,
   HandoffInput,
   ListFilter,
   OwnerType,
+  ReplanTaskInput,
   TaskLink,
   TemplateItemSpec,
+  UnpackDetailLevel,
+  UnpackPlanDraft,
+  UnpackStepInput,
   UpdateTaskInput,
 } from '../shared/types.ts';
 import { authenticateRequest, type AuthConfig } from './auth.ts';
@@ -66,7 +80,11 @@ export interface AppOptions {
   ghRunner?: GhRunner;
   gmailSearch?: GmailSearchFn;
   gmailReader?: GmailReaderDeps;
+  monarchReader?: MonarchReaderDeps;
   discordDeps?: DiscordSessionDeps;
+  unpackDrafter?: UnpackDrafterFn;
+  calendarClient?: CalendarClientDeps;
+  calendarIds?: string[];
 }
 
 function tryServeStatic(
@@ -412,7 +430,7 @@ export function createApp(options: AppOptions): {
 
       if (method === 'POST' && pathname === '/api/sync/github') {
         const body = await readJsonBody<{ repos?: string[] }>(req);
-        const repos = body.repos ?? options.githubRepos ?? ['octocat/tasks', 'octocat/app'];
+        const repos = body.repos ?? options.githubRepos ?? getGithubRepos();
         const pushed = await processExtPushQueue(store, options.ghRunner);
         const summary = await syncGitHubRepos(store, repos, options.ghRunner);
         sendJson(res, 200, { ...summary, pushed });
@@ -420,11 +438,17 @@ export function createApp(options: AppOptions): {
       }
 
       if (method === 'POST' && pathname === '/api/verify/gmail') {
+        const body = await readJsonBody<{ task_ref?: string }>(req);
+        const taskRef = body.task_ref ?? url.searchParams.get('task_ref') ?? undefined;
         const summary = await runGmailVerification(store, {
           search: options.gmailSearch,
           alerts: options.alerts,
+          taskRef,
         });
-        sendJson(res, 200, summary);
+        sendJson(res, 200, {
+          ...summary,
+          task: taskRef ? store.getTask(taskRef) : undefined,
+        });
         return;
       }
 
@@ -572,15 +596,17 @@ export function createApp(options: AppOptions): {
           const body = await readJsonBody<{
             proof: Record<string, unknown>;
             note?: string;
+            actor?: string;
+            no_alert?: boolean;
             client_mutation_id?: string;
           }>(req);
           const task = store.submitForReview(ref, {
-            actor: auth.actor,
+            actor: body.actor ?? auth.actor,
             proof: body.proof ?? {},
             note: body.note,
             client_mutation_id: body.client_mutation_id,
           });
-          if (options.alerts) {
+          if (options.alerts && !body.no_alert) {
             void options.alerts.onSubmittedForReview(task, body.note);
           }
           sendJson(res, 200, { task });
@@ -595,6 +621,29 @@ export function createApp(options: AppOptions): {
             );
           }
           sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'POST' && sub === 'soft-finish') {
+          const body = await readJsonBody<{
+            item_id?: string;
+            timeout_hours?: number;
+            actor?: string;
+            client_mutation_id?: string;
+          }>(req);
+          const task = store.softFinishTask(ref, {
+            ...body,
+            actor: body.actor ?? auth.actor,
+          });
+          sendJson(res, 200, { task });
+          return;
+        }
+        if (method === 'POST' && sub === 'wake') {
+          const body = await readJsonBody<{ actor?: string; client_mutation_id?: string }>(req);
+          const task = store.wakeSoftFinishedTask(ref, {
+            ...body,
+            actor: body.actor ?? auth.actor,
+          });
+          sendJson(res, 200, { task });
           return;
         }
         if (method === 'POST' && sub === 'reopen') {
@@ -614,9 +663,24 @@ export function createApp(options: AppOptions): {
           return;
         }
         if (method === 'POST' && sub === 'checklists') {
-          const body = await readJsonBody<{ label: string; position?: number; client_mutation_id?: string }>(
-            req,
-          );
+          const body = await readJsonBody<{
+            label: string;
+            position?: number;
+            kind?: 'step' | 'decision';
+            options?: Array<{
+              key: string;
+              label: string;
+              title?: string | null;
+              done_when?: string | null;
+              note?: string | null;
+            }> | null;
+            selected_option?: string | null;
+            when_decision_id?: string | null;
+            when_option?: string | null;
+            links?: TaskLink[];
+            auto_check?: ChecklistAutoCheck | null;
+            client_mutation_id?: string;
+          }>(req);
           const item = store.addChecklistItem(ref, body.label, body);
           sendJson(res, 201, { item });
           return;
@@ -672,7 +736,9 @@ export function createApp(options: AppOptions): {
             store,
             ref,
             { ...body, actor: auth.actor },
-            options.discordDeps,
+            options.monarchReader
+              ? { ...options.discordDeps, monarchReader: options.monarchReader }
+              : options.discordDeps,
           );
           sendJson(res, 201, outcome);
           return;
@@ -687,6 +753,124 @@ export function createApp(options: AppOptions): {
           sendJson(res, 200, { task });
           return;
         }
+        if (method === 'POST' && sub === 'replan') {
+          const body = await readJsonBody<ReplanTaskInput>(req);
+          const task = store.getTask(ref);
+          const parent = task.parent_id ? store.getTask(task.parent_id) : task;
+          const detailLevel: UnpackDetailLevel =
+            body.detail_level === 'light' || body.detail_level === 'detailed'
+              ? body.detail_level
+              : 'standard';
+          const draft = await draftUnpackPlan({
+            stepLabel: task.title,
+            parent,
+            stepItem: { links: task.links },
+            options: {
+              detailLevel,
+              includeGmailContext: body.include_gmail_context,
+              includeMonarchContext: body.include_monarch_context,
+              drafter: options.unpackDrafter,
+              gmailReader: options.gmailReader,
+              monarchReader: options.monarchReader,
+            },
+          });
+          const updated = store.applyPlanDraftToTask(task.id, draft, {
+            replace_checklist: body.replace_checklist,
+            actor: body.actor ?? auth.actor,
+          });
+          sendJson(res, 200, {
+            task: updated,
+            draft_meta: {
+              detail_level: draft.detail_level,
+              model: draft.model ?? null,
+              used_gmail_context: Boolean(draft.used_gmail_context),
+              used_monarch_context: Boolean(draft.used_monarch_context),
+              step_count: draft.checklist.length,
+            },
+          });
+          return;
+        }
+        if (method === 'POST' && sub === 'fold-back') {
+          const body = await readJsonBody<FoldBackInput>(req);
+          const outcome = store.foldBackChildTask(ref, {
+            ...body,
+            actor: body.actor ?? auth.actor,
+          });
+          sendJson(res, 200, outcome);
+          return;
+        }
+      }
+
+      // Checklist unpack route: POST /api/checklists/:id/unpack
+      const checklistUnpackMatch = /^\/api\/checklists\/([^/]+)\/unpack$/.exec(pathname);
+      if (checklistUnpackMatch && method === 'POST') {
+        const itemId = decodeURIComponent(checklistUnpackMatch[1]);
+        const body = await readJsonBody<UnpackStepInput>(req);
+        const mode = body.mode === 'ollama' ? 'ollama' : 'empty';
+        const detailLevel: UnpackDetailLevel =
+          body.detail_level === 'light' || body.detail_level === 'detailed'
+            ? body.detail_level
+            : 'standard';
+
+        let draft: UnpackPlanDraft | null = null;
+        if (mode === 'ollama') {
+          const item = store.getChecklistItem(itemId);
+          if (item.kind === 'decision') {
+            sendJson(res, 400, {
+              error: 'Decision checklist items cannot be unpacked into sub-tasks',
+              code: 'VALIDATION_ERROR',
+            });
+            return;
+          }
+          if (item.child_task_id) {
+            sendJson(res, 409, {
+              error: `Checklist item ${itemId} is already unpacked into a sub-task`,
+              code: 'CONFLICT',
+              details: { child_task_id: item.child_task_id },
+            });
+            return;
+          }
+          const parent = store.getTask(item.task_id);
+          if (parent.parent_id) {
+            sendJson(res, 400, {
+              error: 'Nested unpacking beyond 1 level is not supported',
+              code: 'VALIDATION_ERROR',
+            });
+            return;
+          }
+          draft = await draftUnpackPlan({
+            stepLabel: item.label,
+            parent,
+            stepItem: item,
+            options: {
+              detailLevel,
+              includeGmailContext: body.include_gmail_context,
+              includeMonarchContext: body.include_monarch_context,
+              drafter: options.unpackDrafter,
+              gmailReader: options.gmailReader,
+              monarchReader: options.monarchReader,
+            },
+          });
+        }
+
+        const outcome = store.unpackChecklistItem(
+          itemId,
+          { ...body, mode, detail_level: detailLevel, actor: body.actor ?? auth.actor },
+          draft,
+        );
+        sendJson(res, 201, {
+          ...outcome,
+          draft_meta: draft
+            ? {
+                detail_level: draft.detail_level,
+                model: draft.model ?? null,
+                used_gmail_context: Boolean(draft.used_gmail_context),
+                used_monarch_context: Boolean(draft.used_monarch_context),
+                step_count: draft.checklist.length,
+              }
+            : null,
+        });
+        return;
       }
 
       // Checklist item direct routes: /api/checklists/:id
@@ -698,15 +882,84 @@ export function createApp(options: AppOptions): {
             label?: string;
             checked?: boolean;
             position?: number;
+            kind?: 'step' | 'decision';
+            options?: Array<{
+              key: string;
+              label: string;
+              title?: string | null;
+              done_when?: string | null;
+              note?: string | null;
+            }> | null;
+            selected_option?: string | null;
+            when_decision_id?: string | null;
+            when_option?: string | null;
+            links?: TaskLink[];
+            auto_check?: ChecklistAutoCheck | null;
+            actor?: string;
             client_mutation_id?: string;
           }>(req);
-          sendJson(res, 200, { item: store.updateChecklistItem(itemId, body) });
+          sendJson(res, 200, {
+            item: store.updateChecklistItem(itemId, { ...body, actor: body.actor ?? auth.actor }),
+          });
           return;
         }
         if (method === 'DELETE') {
           sendJson(res, 200, store.deleteChecklistItem(itemId));
           return;
         }
+      }
+
+      // Calendar events routes
+      if (pathname === '/api/calendar/events' && method === 'GET') {
+        const from = url.searchParams.get('from') ?? undefined;
+        const to = url.searchParams.get('to') ?? undefined;
+        const includeCancelled = url.searchParams.get('include_cancelled') === '1';
+        sendJson(res, 200, {
+          events: store.listCalendarEvents({ from, to, includeCancelled }),
+        });
+        return;
+      }
+
+      if (pathname === '/api/calendar/sync' && method === 'POST') {
+        const body = await readJsonBody<{
+          days_back?: number;
+          days_forward?: number;
+          calendar_ids?: string[];
+        }>(req);
+        try {
+          const result = await syncGoogleCalendar(store, {
+            calendarIds: body.calendar_ids ?? options.calendarIds,
+            daysBack: body.days_back,
+            daysForward: body.days_forward,
+            client: options.calendarClient,
+          });
+          sendJson(res, 200, result);
+        } catch (err) {
+          sendJson(res, 502, {
+            error: err instanceof Error ? err.message : String(err),
+            code: 'CALENDAR_SYNC_ERROR',
+          });
+        }
+        return;
+      }
+
+      const calAttachMatch = /^\/api\/calendar\/events\/([^/]+)\/attach$/.exec(pathname);
+      if (calAttachMatch && method === 'POST') {
+        const eventId = decodeURIComponent(calAttachMatch[1]);
+        const body = await readJsonBody<{
+          link?: TaskLink;
+          note?: string;
+          discrepancy?: CalendarEventDiscrepancy | null;
+          clear_discrepancy?: boolean;
+        }>(req);
+        const event = store.attachToCalendarEvent(eventId, {
+          link: body.link,
+          note: body.note,
+          discrepancy: body.discrepancy,
+          clearDiscrepancy: body.clear_discrepancy,
+        });
+        sendJson(res, 200, { event });
+        return;
       }
 
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}`, code: 'NOT_FOUND' });

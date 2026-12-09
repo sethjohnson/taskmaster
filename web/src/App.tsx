@@ -1,23 +1,42 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { isTaskForToday, toLocalDateKey } from '../../src/shared/dates.ts';
+import {
+  DEFAULT_AUTO_CHECK_TIMEOUT_HOURS,
+  isTaskSoftFinished,
+} from '../../src/shared/autoCheck.ts';
+import {
+  isTaskForToday,
+  isTaskInErrandsView,
+  isTaskInReadyView,
+  resolveApprovedStatus,
+  resolveKeepOpenStatus,
+  toLocalDateKey,
+} from '../../src/shared/dates.ts';
 import {
   TERMINAL_STATUSES,
+  type CalendarEventRecord,
+  type ChecklistItem,
   type OwnerType,
   type SourceKind,
   type TaskLink,
   type TaskView,
+  type UnpackDetailLevel,
 } from '../../src/shared/types.ts';
+import { CalendarStrip } from './components/CalendarStrip.tsx';
 import { CaptureModal, type CaptureDiscordChoice } from './components/CaptureModal.tsx';
 import { CommandPalette, type PaletteAction } from './components/CommandPalette.tsx';
 import { DiscordModal } from './components/DiscordModal.tsx';
 import { EmailReaderModal } from './components/EmailReaderModal.tsx';
 import { FiltersModal, type ScopeFilter } from './components/FiltersModal.tsx';
 import { MoreModal } from './components/MoreModal.tsx';
+import { ParentCloseModal } from './components/ParentCloseModal.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
 import { SkipModal } from './components/SkipModal.tsx';
+import { StepRichLabel } from './components/StepLinkPills.tsx';
 import { TaskModal } from './components/TaskModal.tsx';
 import { TaskRow } from './components/TaskRow.tsx';
 import { TemplatesModal } from './components/TemplatesModal.tsx';
+import { applyColorMode, getColorMode } from './colorMode.ts';
+import { useSurfaceInboxInViews, useSurfaceReviewInViews } from './inboxSurface.ts';
 import { SyncEngine, type EngineSnapshot } from './sync/engine.ts';
 
 type PrimaryViewKey = 'inbox' | 'today' | 'ready' | 'waiting' | 'errands' | 'projects';
@@ -60,6 +79,8 @@ export function App() {
   const [snap, setSnap] = useState<EngineSnapshot>(() => engine.getSnapshot());
   const [view, setView] = useState<ViewKey>('today');
   const [scopesByView, setScopesByView] = useState<Record<string, ScopeFilter>>(loadViewScopes);
+  const [surfaceInboxInViews, setSurfaceInboxInViews] = useSurfaceInboxInViews();
+  const [surfaceReviewInViews, setSurfaceReviewInViews] = useSurfaceReviewInViews();
   const [areaFilter, setAreaFilter] = useState<string | null>(null);
   const [componentFilter, setComponentFilter] = useState<string | null>(null);
   const [tagFilter, setTagFilter] = useState<string | null>(null);
@@ -79,15 +100,51 @@ export function App() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [discordTaskId, setDiscordTaskId] = useState<string | null>(null);
+  const [discordModal, setDiscordModal] = useState<{ taskId: string; mode: 'new' | 'manage' } | null>(null);
   const [emailLink, setEmailLink] = useState<TaskLink | null>(null);
   const [skipTarget, setSkipTarget] = useState<TaskView | null>(null);
+  const [parentCloseTarget, setParentCloseTarget] = useState<TaskView | null>(null);
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [pendingUndo, setPendingUndo] = useState<PendingUndoItem | null>(null);
   const [hiddenTaskIds, setHiddenTaskIds] = useState<Set<string>>(() => new Set());
   const [justCompletedIds, setJustCompletedIds] = useState<Set<string>>(() => new Set());
   const [pendingRemoteClose, setPendingRemoteClose] = useState<Record<string, number>>({});
   const [showCompletedToday, setShowCompletedToday] = useState(true);
+  const [calendarEvents, setCalendarEvents] = useState<CalendarEventRecord[]>([]);
+  const [calendarSyncing, setCalendarSyncing] = useState(false);
+
+  const fetchCalendarEvents = useCallback(async () => {
+    try {
+      const from = toLocalDateKey(nowIso);
+      const to = toLocalDateKey(new Date(Date.parse(nowIso) + 7 * 86400 * 1000).toISOString());
+      const headers: Record<string, string> = {};
+      if (snap.bearerToken) headers.Authorization = `Bearer ${snap.bearerToken}`;
+      const res = await fetch(`/api/calendar/events?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, {
+        headers,
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { events?: CalendarEventRecord[] };
+      setCalendarEvents(data.events ?? []);
+    } catch {
+      // Offline or calendar not configured; keep existing cache
+    }
+  }, [nowIso, snap.bearerToken]);
+
+  const handleSyncCalendar = useCallback(async () => {
+    setCalendarSyncing(true);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (snap.bearerToken) headers.Authorization = `Bearer ${snap.bearerToken}`;
+      await fetch('/api/calendar/sync', { method: 'POST', headers, body: '{}' });
+      await fetchCalendarEvents();
+    } finally {
+      setCalendarSyncing(false);
+    }
+  }, [snap.bearerToken, fetchCalendarEvents]);
+
+  useEffect(() => {
+    void fetchCalendarEvents();
+  }, [fetchCalendarEvents]);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const pendingChord = useRef<string | null>(null);
@@ -109,6 +166,10 @@ export function App() {
       return updated;
     });
   };
+
+  useEffect(() => {
+    applyColorMode(getColorMode());
+  }, []);
 
   useEffect(() => {
     const unsub = engine.subscribe(setSnap);
@@ -271,6 +332,10 @@ export function App() {
             if (t.source_kind !== 'local') return false;
           } else if (term === 'is:agent') {
             if (t.owner_type !== 'agent') return false;
+          } else if (term === 'is:inbox' || term === 'is:triage') {
+            if (t.status !== 'triage') return false;
+          } else if (term === 'is:review' || term === 'is:tentative') {
+            if (t.status !== 'in_review') return false;
           } else if (term.startsWith('area:')) {
             if ((t.area ?? '') !== term.slice(5)) return false;
           } else if (term.startsWith('tag:')) {
@@ -298,6 +363,32 @@ export function App() {
     ],
   );
 
+  const tasksById = useMemo(() => {
+    const map = new Map<string, TaskView>();
+    for (const t of snap.tasks) map.set(t.id, t);
+    return map;
+  }, [snap.tasks]);
+
+  const openParentIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of snap.tasks) {
+      if (!TERMINAL_STATUSES.has(t.status)) set.add(t.id);
+    }
+    return set;
+  }, [snap.tasks]);
+
+  const openChildrenByParent = useMemo(() => {
+    const map = new Map<string, TaskView[]>();
+    for (const t of snap.tasks) {
+      if (t.parent_id && !TERMINAL_STATUSES.has(t.status)) {
+        const list = map.get(t.parent_id) ?? [];
+        list.push(t);
+        map.set(t.parent_id, list);
+      }
+    }
+    return map;
+  }, [snap.tasks]);
+
   const projects = useMemo(() => {
     const childrenByParent = new Map<string, TaskView[]>();
     for (const t of snap.tasks) {
@@ -311,31 +402,56 @@ export function App() {
       .filter((t) => childrenByParent.has(t.id) && !TERMINAL_STATUSES.has(t.status))
       .map((parent) => {
         const allChildren = childrenByParent.get(parent.id) ?? [];
-        const visibleChildren = allChildren.filter(matchesActiveFilters);
+        const visibleChildren = allChildren.filter(
+          (c) =>
+            matchesActiveFilters(c) &&
+            (surfaceInboxInViews || c.status !== 'triage') &&
+            (surfaceReviewInViews || c.status !== 'in_review'),
+        );
         const doneCount = visibleChildren.filter((c) => TERMINAL_STATUSES.has(c.status)).length;
         return { parent, children: visibleChildren, doneCount };
       })
       .filter((p) => p.children.length > 0 || matchesActiveFilters(p.parent));
-  }, [snap.tasks, matchesActiveFilters]);
+  }, [snap.tasks, matchesActiveFilters, surfaceInboxInViews, surfaceReviewInViews]);
 
   const counts = useMemo(() => {
     const visibleOpen = snap.tasks.filter((t) => !hiddenTaskIds.has(t.id));
     const inbox = visibleOpen.filter((t) => t.status === 'triage').length;
-    const today = visibleOpen.filter((t) => isTaskForToday(t, nowIso) && !hasOpenBlocker(t)).length;
-    const ready = visibleOpen.filter(
-      (t) => (t.status === 'ready' || t.status === 'deferred') && t.is_available && !hasOpenBlocker(t),
+    const review = visibleOpen.filter((t) => t.status === 'in_review').length;
+    const today = visibleOpen.filter(
+      (t) =>
+        isTaskForToday(t, nowIso, {
+          includeTriage: surfaceInboxInViews,
+          includeReview: surfaceReviewInViews,
+        }) && !hasOpenBlocker(t),
+    ).length;
+    const ready = visibleOpen.filter((t) =>
+      isTaskInReadyView(t, nowIso, {
+        includeTriage: surfaceInboxInViews,
+        includeReview: surfaceReviewInViews,
+        hasOpenBlocker: hasOpenBlocker(t),
+        openParentIds,
+      }),
     ).length;
     const waiting = visibleOpen.filter(
-      (t) => t.status === 'waiting_on_human' || t.status === 'waiting_on_agent' || t.status === 'in_review',
+      (t) =>
+        t.status === 'waiting_on_human' ||
+        t.status === 'waiting_on_agent' ||
+        t.status === 'in_review' ||
+        isTaskSoftFinished(t),
     ).length;
     const waitingNeedsHuman = visibleOpen.filter(
       (t) => t.status === 'waiting_on_human' || t.status === 'in_review',
     ).length;
-    const errands = visibleOpen.filter(
-      (t) => !TERMINAL_STATUSES.has(t.status) && (t.is_list || t.area === 'errands'),
+    const errands = visibleOpen.filter((t) =>
+      isTaskInErrandsView(t, {
+        includeTriage: surfaceInboxInViews,
+        includeReview: surfaceReviewInViews,
+      }),
     ).length;
     return {
       inbox,
+      review,
       today,
       ready,
       waiting,
@@ -343,7 +459,16 @@ export function App() {
       errands,
       projects: projects.length,
     };
-  }, [snap.tasks, hiddenTaskIds, nowIso, hasOpenBlocker, projects.length]);
+  }, [
+    snap.tasks,
+    hiddenTaskIds,
+    nowIso,
+    hasOpenBlocker,
+    projects.length,
+    openParentIds,
+    surfaceInboxInViews,
+    surfaceReviewInViews,
+  ]);
 
   const completedTodayTasks = useMemo(() => {
     return snap.tasks.filter((t) => {
@@ -359,7 +484,7 @@ export function App() {
   }, [snap.tasks, justCompletedIds, matchesActiveFilters, todayKey, view]);
 
   const visibleTasks = useMemo(() => {
-    return snap.tasks.filter((t) => {
+    const filtered = snap.tasks.filter((t) => {
       if (!matchesActiveFilters(t)) return false;
       // Keep newly checked items in-place during the brief 1.2s animation window
       if (justCompletedIds.has(t.id)) {
@@ -369,25 +494,67 @@ export function App() {
         if (view === 'errands') return t.is_list || t.area === 'errands';
       }
       if (view === 'inbox') return t.status === 'triage';
-      if (view === 'today') return isTaskForToday(t, nowIso) && !hasOpenBlocker(t);
+      if (view === 'today') {
+        return (
+          isTaskForToday(t, nowIso, {
+            includeTriage: surfaceInboxInViews,
+            includeReview: surfaceReviewInViews,
+          }) && !hasOpenBlocker(t)
+        );
+      }
       if (view === 'ready') {
-        return (t.status === 'ready' || t.status === 'deferred') && t.is_available && !hasOpenBlocker(t);
+        return isTaskInReadyView(t, nowIso, {
+          includeTriage: surfaceInboxInViews,
+          includeReview: surfaceReviewInViews,
+          hasOpenBlocker: hasOpenBlocker(t),
+          openParentIds,
+        });
       }
       if (view === 'waiting') {
-        return t.status === 'waiting_on_human' || t.status === 'waiting_on_agent' || t.status === 'in_review';
+        return (
+          t.status === 'waiting_on_human' ||
+          t.status === 'waiting_on_agent' ||
+          t.status === 'in_review' ||
+          isTaskSoftFinished(t)
+        );
       }
       if (view === 'errands') {
-        return !TERMINAL_STATUSES.has(t.status) && (t.is_list || t.area === 'errands');
+        return isTaskInErrandsView(t, {
+          includeTriage: surfaceInboxInViews,
+          includeReview: surfaceReviewInViews,
+        });
       }
       if (view === 'projects') {
-        return Boolean(t.parent_id);
+        return (
+          Boolean(t.parent_id) &&
+          (surfaceInboxInViews || t.status !== 'triage') &&
+          (surfaceReviewInViews || t.status !== 'in_review')
+        );
       }
       return TERMINAL_STATUSES.has(t.status);
     });
-  }, [snap.tasks, view, matchesActiveFilters, nowIso, hasOpenBlocker, justCompletedIds]);
 
-  const handleCompleteInPlace = useCallback(
-    (task: TaskView) => {
+    if (view === 'today' || view === 'ready') {
+      // Place tentatively crossed-off items below active uncompleted tasks
+      filtered.sort(
+        (a, b) => Number(a.status === 'in_review') - Number(b.status === 'in_review'),
+      );
+    }
+    return filtered;
+  }, [
+    snap.tasks,
+    view,
+    matchesActiveFilters,
+    nowIso,
+    hasOpenBlocker,
+    justCompletedIds,
+    openParentIds,
+    surfaceInboxInViews,
+    surfaceReviewInViews,
+  ]);
+
+  const commitCompleteInPlace = useCallback(
+    (task: TaskView, cascadeChildren?: 'close' | 'detach') => {
       // Linger in-place for 1.2s so the spring check + ring burst + strikethrough play visibly
       setJustCompletedIds((prev) => {
         const next = new Set(prev);
@@ -410,13 +577,64 @@ export function App() {
             delete next[task.id];
             return next;
           });
-          void engine.completeTask(task.id, { status: 'done' });
+          void engine.completeTask(task.id, { status: 'done', cascade_children: cascadeChildren });
         }, 4000);
         setPendingRemoteClose((prev) => ({ ...prev, [task.id]: timer }));
         return;
       }
 
-      void engine.completeTask(task.id, { status: 'done' });
+      void engine.completeTask(task.id, { status: 'done', cascade_children: cascadeChildren });
+    },
+    [engine],
+  );
+
+  const handleCompleteInPlace = useCallback(
+    (task: TaskView) => {
+      const openKids = openChildrenByParent.get(task.id) ?? [];
+      if (openKids.length > 0) {
+        setParentCloseTarget(task);
+        return;
+      }
+      commitCompleteInPlace(task);
+    },
+    [openChildrenByParent, commitCompleteInPlace],
+  );
+
+  const handleUnpackStep = useCallback(
+    async (
+      item: ChecklistItem,
+      options: { mode: 'empty' | 'ollama'; detail_level: UnpackDetailLevel; openDiscord?: boolean },
+    ): Promise<TaskView> => {
+      const { child } = await engine.unpackChecklistItem(item.id, {
+        mode: options.mode,
+        detail_level: options.detail_level,
+      });
+      if (options.openDiscord) {
+        setDiscordModal({ taskId: child.id, mode: 'new' });
+      }
+      return child;
+    },
+    [engine],
+  );
+
+  const handleFoldFromToday = useCallback(
+    (task: TaskView) => {
+      void engine.foldFromToday(task.id);
+    },
+    [engine],
+  );
+
+  const handleReplanTask = useCallback(
+    async (taskId: string, detailLevel: UnpackDetailLevel) => {
+      await engine.replanTask(taskId, { detail_level: detailLevel, replace_checklist: true });
+    },
+    [engine],
+  );
+
+  const handleFoldBackTask = useCallback(
+    async (childId: string, preserveNotes: boolean): Promise<TaskView> => {
+      const { parent } = await engine.foldBackTask(childId, preserveNotes);
+      return parent;
     },
     [engine],
   );
@@ -468,6 +686,25 @@ export function App() {
     [engine, scheduleUndoAction, tomorrowKey],
   );
 
+  const handleApproveTask = useCallback(
+    (task: TaskView) => {
+      const nextStatus = resolveApprovedStatus(task, nowIso);
+      void engine.updateTask(task.id, { status: nextStatus });
+    },
+    [engine, nowIso],
+  );
+
+  const handleDismissReview = useCallback(
+    (task: TaskView) => {
+      const nextStatus = resolveKeepOpenStatus(task, nowIso);
+      void engine.updateTask(task.id, {
+        status: nextStatus,
+        reason: 'Kept open from tentative review',
+      });
+    },
+    [engine, nowIso],
+  );
+
   const handlePlanToday = useCallback(
     (task: TaskView) => {
       void engine.updateTask(task.id, {
@@ -480,6 +717,30 @@ export function App() {
     [engine, todayKey],
   );
 
+  const handleSoftFinish = useCallback(
+    (task: TaskView, item?: ChecklistItem) => {
+      const hrs = item?.auto_check?.timeout_hours ?? DEFAULT_AUTO_CHECK_TIMEOUT_HOURS;
+      scheduleUndoAction(task, `Soft-finished #${task.num} (snoozed ${hrs}h for Gmail)`, () =>
+        engine.softFinishTask(task.id, { item_id: item?.id, timeout_hours: hrs }),
+      );
+    },
+    [engine, scheduleUndoAction],
+  );
+
+  const handleWakeSoftFinish = useCallback(
+    (task: TaskView) => {
+      void engine.wakeSoftFinishedTask(task.id);
+    },
+    [engine],
+  );
+
+  const handleVerifyAutoCheck = useCallback(
+    async (task: TaskView) => {
+      await engine.verifyGmail(task.id);
+    },
+    [engine],
+  );
+
   const anyModalOpen =
     captureOpen ||
     paletteOpen ||
@@ -488,7 +749,7 @@ export function App() {
     filtersOpen ||
     moreOpen ||
     Boolean(selectedTaskId) ||
-    Boolean(discordTaskId) ||
+    Boolean(discordModal) ||
     Boolean(emailLink) ||
     Boolean(skipTarget);
 
@@ -560,6 +821,9 @@ export function App() {
           } else {
             handleCompleteInPlace(focusedTask);
           }
+        } else if (key === 'a' && focusedTask.status === 'triage') {
+          e.preventDefault();
+          handleApproveTask(focusedTask);
         } else if (key === 't') {
           e.preventDefault();
           handlePlanToday(focusedTask);
@@ -583,6 +847,7 @@ export function App() {
     triggerUndo,
     handleCompleteInPlace,
     handleReopenTask,
+    handleApproveTask,
     handlePlanToday,
     handleDeferTomorrowWithUndo,
   ]);
@@ -622,12 +887,19 @@ export function App() {
     { id: 'sync', label: 'Sync Now', run: () => void engine.syncNow() },
     { id: 'sync-gh', label: 'Sync GitHub Issues', run: () => void engine.syncGitHub() },
     { id: 'templates', label: 'Open Checklist Templates', run: () => setTemplatesOpen(true) },
+    {
+      id: 'toggle-inbox-surface',
+      label: surfaceInboxInViews
+        ? 'Hide Unapproved Inbox Items from Normal Views'
+        : 'Show Unapproved Inbox Items in Normal Views',
+      run: () => setSurfaceInboxInViews(!surfaceInboxInViews),
+    },
     { id: 'settings', label: 'Open Areas & iPhone Setup', run: () => setSettingsOpen(true) },
   ];
 
   const discordTask = useMemo(
-    () => (discordTaskId ? snap.tasks.find((t) => t.id === discordTaskId) ?? null : null),
-    [discordTaskId, snap.tasks],
+    () => (discordModal ? snap.tasks.find((t) => t.id === discordModal.taskId) ?? null : null),
+    [discordModal, snap.tasks],
   );
 
   async function applyCaptureDiscordChoice(taskId: string, choice?: CaptureDiscordChoice) {
@@ -637,7 +909,7 @@ export function App() {
         profile: choice.profile,
         workspace: choice.workspace,
       });
-      setDiscordTaskId(taskId);
+      setDiscordModal({ taskId, mode: 'manage' });
       return;
     }
     if (choice.mode === 'link') {
@@ -646,25 +918,40 @@ export function App() {
         thread_id: choice.session.existingThreadId ?? undefined,
         thread_url: choice.session.threadUrl ?? undefined,
       });
-      setDiscordTaskId(taskId);
+      setDiscordModal({ taskId, mode: 'manage' });
     }
   }
 
   const renderTaskRow = (task: TaskView) => {
     const isPendingRemote = Boolean(pendingRemoteClose[task.id]);
     const displayTask: TaskView = isPendingRemote ? { ...task, status: 'done' } : task;
+    const parentTask = task.parent_id ? tasksById.get(task.parent_id) ?? null : null;
     return (
       <TaskRow
         key={task.id}
         task={displayTask}
         activeView={view}
         filteredArea={areaFilter}
+        parentTask={parentTask}
+        childTasksById={tasksById}
         focused={focusedTaskId === task.id}
         justCompleted={justCompletedIds.has(task.id)}
         closingRemotePending={isPendingRemote}
         onOpen={(t) => setSelectedTaskId(t.id)}
+        onOpenTaskById={(id) => setSelectedTaskId(id)}
         onOpenEmail={(link) => setEmailLink(link)}
-        onOpenDiscord={(t) => setDiscordTaskId(t.id)}
+        onOpenDiscord={(t, mode) => setDiscordModal({ taskId: t.id, mode: mode ?? 'manage' })}
+        onToggleChecklist={(id, item) => engine.toggleChecklistItem(id, item)}
+        onSelectDecision={(id, item, optionKey) =>
+          engine.selectDecisionOption(id, item, optionKey)
+        }
+        onUnpackStep={handleUnpackStep}
+        onFoldFromToday={handleFoldFromToday}
+        onSoftFinish={handleSoftFinish}
+        onWakeSoftFinish={handleWakeSoftFinish}
+        onVerifyAutoCheck={handleVerifyAutoCheck}
+        onApprove={handleApproveTask}
+        onDismissReview={handleDismissReview}
         onComplete={handleCompleteInPlace}
         onReopen={handleReopenTask}
         onPlanToday={handlePlanToday}
@@ -677,7 +964,13 @@ export function App() {
   const daytimeToday = visibleTasks.filter((t) => t.day_slot !== 'evening');
   const eveningToday = visibleTasks.filter((t) => t.day_slot === 'evening');
 
+  const inboxSurfaceFilterActive =
+    !surfaceInboxInViews && view !== 'inbox' && view !== 'waiting' && view !== 'closed';
+  const reviewSurfaceFilterActive =
+    !surfaceReviewInViews && view !== 'inbox' && view !== 'waiting' && view !== 'closed';
   const activeFilterCount =
+    (inboxSurfaceFilterActive ? 1 : 0) +
+    (reviewSurfaceFilterActive ? 1 : 0) +
     (areaFilter !== null ? 1 : 0) +
     (componentFilter !== null ? 1 : 0) +
     (tagFilter !== null ? 1 : 0) +
@@ -919,6 +1212,24 @@ export function App() {
 
         {activeFilterCount > 0 && (
           <div className="active-filters-scroll">
+            {inboxSurfaceFilterActive && (
+              <button
+                type="button"
+                className="chip active"
+                onClick={() => setSurfaceInboxInViews(true)}
+              >
+                inbox:hidden ×
+              </button>
+            )}
+            {reviewSurfaceFilterActive && (
+              <button
+                type="button"
+                className="chip active"
+                onClick={() => setSurfaceReviewInViews(true)}
+              >
+                review:hidden ×
+              </button>
+            )}
             {areaFilter && (
               <button
                 type="button"
@@ -984,6 +1295,13 @@ export function App() {
 
           {view === 'today' ? (
             <>
+              <CalendarStrip
+                events={calendarEvents}
+                todayKey={todayKey}
+                syncing={calendarSyncing}
+                onSync={() => void handleSyncCalendar()}
+                onOpenEmail={(link) => setEmailLink(link)}
+              />
               <section>
                 <div className="section-header">
                   <h2 className="section-title">Daytime ({daytimeToday.length})</h2>
@@ -1048,11 +1366,72 @@ export function App() {
                     ? task.checklist.filter((c) => !c.checked)
                     : task.checklist;
                   return (
-                    <div key={task.id} className="errand-card">
+                    <div
+                      key={task.id}
+                      className={`errand-card${
+                        task.status === 'in_review'
+                          ? ' tentative-done'
+                          : task.status === 'triage'
+                            ? ' needs-approval'
+                            : ''
+                      }`}
+                    >
+                      {task.status === 'in_review' && (
+                        <div className="inbox-approval-row">
+                          <span className="review-badge">
+                            <svg viewBox="0 0 16 16" aria-hidden="true" className="inbox-badge-icon">
+                              <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zm3.03 4.97-3.65 3.65a.75.75 0 0 1-1.06 0L4.7 8.5a.75.75 0 1 1 1.06-1.06l1.09 1.09 3.12-3.12a.75.75 0 1 1 1.06 1.06z" />
+                            </svg>
+                            <span>Tentatively done · Confirm?</span>
+                          </span>
+                          <div className="inbox-quick-actions">
+                            <button
+                              type="button"
+                              className="inbox-act-btn approve"
+                              onClick={() => handleCompleteInPlace(task)}
+                            >
+                              Confirm Done
+                            </button>
+                            <button
+                              type="button"
+                              className="inbox-act-btn dismiss"
+                              onClick={() => handleDismissReview(task)}
+                            >
+                              Keep Open
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {task.status === 'triage' && (
+                        <div className="inbox-approval-row">
+                          <span className="inbox-badge">
+                            <svg viewBox="0 0 16 16" aria-hidden="true" className="inbox-badge-icon">
+                              <path d="M2.5 3h11l1.2 6v3.5a1 1 0 0 1-1 1H2.3a1 1 0 0 1-1-1V9L2.5 3zm.7 6H5.8a2.2 2.2 0 0 0 4.4 0h2.6l-.8-4.5H4L3.2 9z" />
+                            </svg>
+                            <span>In Inbox · Needs approval</span>
+                          </span>
+                          <div className="inbox-quick-actions">
+                            <button
+                              type="button"
+                              className="inbox-act-btn approve"
+                              onClick={() => handleApproveTask(task)}
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              className="inbox-act-btn dismiss"
+                              onClick={() => handleSkipRequest(task)}
+                            >
+                              Skip
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       <div className="dialog-header">
                         <button
                           type="button"
-                          className="errand-title-btn"
+                          className={`errand-title-btn${task.status === 'in_review' ? ' tentative-text' : ''}`}
                           onClick={() => setSelectedTaskId(task.id)}
                         >
                           #{task.num} {task.title}
@@ -1068,15 +1447,33 @@ export function App() {
                       {steps.length > 0 ? (
                         <div className="task-list">
                           {steps.map((item) => (
-                            <button
+                            <div
                               key={item.id}
-                              type="button"
-                              className={`errand-item${item.checked ? ' checked' : ''}`}
-                              onClick={() => void engine.toggleChecklistItem(task.id, item)}
+                              className={`errand-item${item.checked ? ' checked' : ''}${item.links?.length ? ' has-links' : ''}`}
+                              onClick={(e) => {
+                                if ((e.target as HTMLElement).closest('a, button')) return;
+                                void engine.toggleChecklistItem(task.id, item);
+                              }}
                             >
-                              <span className="errand-box">{item.checked ? '✓' : ''}</span>
-                              <span>{item.label}</span>
-                            </button>
+                              <button
+                                type="button"
+                                role="checkbox"
+                                aria-checked={item.checked}
+                                aria-label={item.label}
+                                className="errand-check-btn"
+                                onClick={() => void engine.toggleChecklistItem(task.id, item)}
+                              >
+                                <span className="errand-box" aria-hidden="true">
+                                  {item.checked ? '✓' : ''}
+                                </span>
+                              </button>
+                              <StepRichLabel
+                                label={item.label}
+                                links={item.links}
+                                onOpenEmail={(link) => setEmailLink(link)}
+                                className="errand-label"
+                              />
+                            </div>
                           ))}
                         </div>
                       ) : (
@@ -1155,10 +1552,13 @@ export function App() {
                 [
                   ['waiting_on_human', 'Waiting on Me'],
                   ['in_review', 'Needs Verification / In Review'],
+                  ['soft_finished', 'Snoozed · Waiting for Auto-Confirm'],
                   ['waiting_on_agent', 'Waiting on Agent'],
                 ] as const
               ).map(([st, label]) => {
-                const group = visibleTasks.filter((t) => t.status === st);
+                const group = visibleTasks.filter((t) =>
+                  st === 'soft_finished' ? isTaskSoftFinished(t) : t.status === st,
+                );
                 return (
                   <section key={st}>
                     <div className="section-header">
@@ -1298,9 +1698,12 @@ export function App() {
       <TaskModal
         task={selectedTask}
         areas={snap.areas}
+        parentTask={selectedTask?.parent_id ? tasksById.get(selectedTask.parent_id) ?? null : null}
+        childTasksById={tasksById}
         onClose={() => setSelectedTaskId(null)}
+        onSelectTask={(id) => setSelectedTaskId(id)}
         onOpenEmail={(link) => setEmailLink(link)}
-        onOpenDiscord={(t) => setDiscordTaskId(t.id)}
+        onOpenDiscord={(t) => setDiscordModal({ taskId: t.id, mode: 'manage' })}
         onSave={(id, patch) => engine.updateTask(id, patch)}
         onComplete={(id, st) => {
           const target = snap.tasks.find((t) => t.id === id);
@@ -1324,6 +1727,17 @@ export function App() {
         }}
         onHandoff={(id, to, reason) => engine.handoffTask(id, { to, reason })}
         onToggleChecklist={(id, item) => engine.toggleChecklistItem(id, item)}
+        onSelectDecision={(id, item, optionKey) =>
+          engine.selectDecisionOption(id, item, optionKey)
+        }
+        onPlanToday={handlePlanToday}
+        onFoldFromToday={handleFoldFromToday}
+        onUnpackStep={handleUnpackStep}
+        onReplan={handleReplanTask}
+        onFoldBack={handleFoldBackTask}
+        onSoftFinish={handleSoftFinish}
+        onWakeSoftFinish={handleWakeSoftFinish}
+        onVerifyAutoCheck={handleVerifyAutoCheck}
         onAddChecklist={(id, label) => engine.addChecklistItem(id, label)}
       />
 
@@ -1368,6 +1782,10 @@ export function App() {
       <FiltersModal
         open={filtersOpen}
         scope={scope}
+        surfaceInboxInViews={surfaceInboxInViews}
+        inboxCount={counts.inbox}
+        surfaceReviewInViews={surfaceReviewInViews}
+        reviewCount={counts.review}
         areaFilter={areaFilter}
         componentFilter={componentFilter}
         tagFilter={tagFilter}
@@ -1378,6 +1796,8 @@ export function App() {
         components={componentCounts}
         tags={tagCounts}
         onChangeScope={setScopeForView}
+        onChangeSurfaceInbox={setSurfaceInboxInViews}
+        onChangeSurfaceReview={setSurfaceReviewInViews}
         onChangeArea={setAreaFilter}
         onChangeComponent={setComponentFilter}
         onChangeTag={setTagFilter}
@@ -1385,6 +1805,8 @@ export function App() {
         onChangeSource={setSourceFilter}
         onReset={() => {
           setScopeForView('all');
+          setSurfaceInboxInViews(true);
+          setSurfaceReviewInViews(true);
           setAreaFilter(null);
           setComponentFilter(null);
           setTagFilter(null);
@@ -1421,10 +1843,18 @@ export function App() {
         onClose={() => setSkipTarget(null)}
       />
 
+      <ParentCloseModal
+        task={parentCloseTarget}
+        openChildren={parentCloseTarget ? openChildrenByParent.get(parentCloseTarget.id) ?? [] : []}
+        onConfirm={(task, cascade) => commitCompleteInPlace(task, cascade)}
+        onClose={() => setParentCloseTarget(null)}
+      />
+
       <DiscordModal
         task={discordTask}
         engine={engine}
-        onClose={() => setDiscordTaskId(null)}
+        initialTab={discordModal?.mode === 'new' ? 'new' : 'auto'}
+        onClose={() => setDiscordModal(null)}
       />
     </div>
   );

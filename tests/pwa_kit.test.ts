@@ -16,7 +16,7 @@ test('freshness endpoint, SSE hello build stamp, and debug-log sink', async () =
 
   const db = openDatabase(path.join(dir, 'test.db'));
   const store = new TaskStore(db, { logsDir: path.join(dir, 'logs') });
-  const { token } = store.createAuthToken('test', 'human', ['read', 'write', 'admin']);
+  const { token } = store.createAuthToken('test', 'owner', ['read', 'write', 'admin']);
   const debugLogFile = path.join(dir, 'logs', 'client-debug.jsonl');
 
   const { server, sse } = createApp({

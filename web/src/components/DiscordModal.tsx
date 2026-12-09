@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { TaskLink, TaskView } from '../../../src/shared/types.ts';
+import { externalLinkProps, isIosStandalone, toDiscordAppUrl } from '../externalLinks.ts';
 import type {
   DiscordSessionOption,
   DiscordSessionsPayload,
@@ -9,6 +10,7 @@ import type {
 interface DiscordModalProps {
   task: TaskView | null;
   engine: SyncEngine;
+  initialTab?: 'new' | 'auto';
   onClose: () => void;
 }
 
@@ -16,9 +18,7 @@ export function isDiscordLink(link: TaskLink): boolean {
   return link.kind === 'discord' || /discord(?:app)?\.com\/channels\//i.test(link.url);
 }
 
-export function toDiscordAppUrl(url: string): string {
-  return url.replace(/^https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\//i, 'discord://discord.com/');
-}
+export { toDiscordAppUrl };
 
 function formatRelTime(ms: number): string {
   if (!ms) return '';
@@ -29,7 +29,7 @@ function formatRelTime(ms: number): string {
   return `${Math.floor(diffSec / 86400)}d`;
 }
 
-export function DiscordModal({ task, engine, onClose }: DiscordModalProps) {
+export function DiscordModal({ task, engine, initialTab = 'auto', onClose }: DiscordModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<'new' | 'existing'>('new');
   const [loading, setLoading] = useState(false);
@@ -55,6 +55,9 @@ export function DiscordModal({ task, engine, onClose }: DiscordModalProps) {
       setSendBrief(true);
       setSearch('');
       setTitle(`#${task.num} ${task.title}`.slice(0, 92));
+      if (initialTab === 'new') {
+        setTab('new');
+      }
       setLoading(true);
       void engine
         .getDiscordSessions(task.id)
@@ -62,8 +65,12 @@ export function DiscordModal({ task, engine, onClose }: DiscordModalProps) {
           setData(res);
           setWorkspace(res.suggestedWorkspace);
           setProfile(res.suggestedProfile || res.defaultProfile || 'code');
-          const hasStrongMatch = res.sessions.some((s) => s.matchScore >= 40);
-          setTab(hasStrongMatch ? 'existing' : 'new');
+          if (initialTab === 'new') {
+            setTab('new');
+          } else {
+            const hasStrongMatch = res.sessions.some((s) => s.matchScore >= 40);
+            setTab(hasStrongMatch ? 'existing' : 'new');
+          }
         })
         .catch((err) => {
           setError(err instanceof Error ? err.message : String(err));
@@ -73,7 +80,7 @@ export function DiscordModal({ task, engine, onClose }: DiscordModalProps) {
     } else if (dlg.open) {
       dlg.close();
     }
-  }, [task, engine]);
+  }, [task, engine, initialTab]);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -194,21 +201,21 @@ export function DiscordModal({ task, engine, onClose }: DiscordModalProps) {
             </div>
             <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
               <a
-                href={readyThreadUrl}
-                target="_blank"
-                rel="noreferrer"
+                {...externalLinkProps(readyThreadUrl)}
                 className="btn btn-discord"
                 onClick={onClose}
               >
                 Open in Discord ↗
               </a>
-              <a
-                href={toDiscordAppUrl(readyThreadUrl)}
-                className="btn btn-sm"
-                title="Direct discord:// URI scheme"
-              >
-                App URI
-              </a>
+              {!isIosStandalone() && (
+                <a
+                  href={toDiscordAppUrl(readyThreadUrl)}
+                  className="btn btn-sm"
+                  title="Direct discord:// URI scheme"
+                >
+                  App URI
+                </a>
+              )}
             </div>
           </div>
         )}
@@ -222,21 +229,21 @@ export function DiscordModal({ task, engine, onClose }: DiscordModalProps) {
               {linkedDiscord.map((l) => (
                 <div key={l.url} className="discord-linked-item">
                   <a
-                    href={l.url}
-                    target="_blank"
-                    rel="noreferrer"
+                    {...externalLinkProps(l.url)}
                     className="btn btn-discord"
                     style={{ flex: '1 1 auto', justifyContent: 'center' }}
                   >
                     {l.label === 'Discord Thread' ? 'Open in Discord' : l.label} ↗
                   </a>
-                  <a
-                    href={toDiscordAppUrl(l.url)}
-                    className="btn btn-sm"
-                    title="Force discord:// app scheme"
-                  >
-                    App
-                  </a>
+                  {!isIosStandalone() && (
+                    <a
+                      href={toDiscordAppUrl(l.url)}
+                      className="btn btn-sm"
+                      title="Force discord:// app scheme"
+                    >
+                      App
+                    </a>
+                  )}
                   <button
                     type="button"
                     className="btn btn-sm btn-danger"
@@ -381,9 +388,7 @@ export function DiscordModal({ task, engine, onClose }: DiscordModalProps) {
                     </div>
                     {s.threadUrl ? (
                       <a
-                        href={s.threadUrl}
-                        target="_blank"
-                        rel="noreferrer"
+                        {...externalLinkProps(s.threadUrl)}
                         className="btn btn-discord btn-sm"
                         onClick={() => void handleLinkSession(s)}
                       >

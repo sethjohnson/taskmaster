@@ -1,5 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { TaskLink } from '../../../src/shared/types.ts';
+import {
+  externalLinkProps,
+  rewriteHtmlLinksForExternalBrowser,
+  useExternalBrowserTarget,
+} from '../externalLinks.ts';
 
 interface GmailMeta {
   id: string;
@@ -34,6 +39,7 @@ export function EmailReaderModal({ link, bearerToken, onClose }: EmailReaderModa
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<GmailPreviewPayload | null>(null);
   const [viewMode, setViewMode] = useState<'html' | 'text'>('html');
+  const [externalBrowser] = useExternalBrowserTarget();
 
   async function loadPreview(url: string, messageId?: string) {
     setLoading(true);
@@ -82,11 +88,18 @@ export function EmailReaderModal({ link, bearerToken, onClose }: EmailReaderModa
     return () => dlg.removeEventListener('close', handleClose);
   }, [onClose]);
 
+  const active = preview?.active ?? null;
+  const renderedHtml = useMemo(
+    () =>
+      active?.body_html
+        ? rewriteHtmlLinksForExternalBrowser(active.body_html, { target: externalBrowser })
+        : null,
+    [active?.body_html, externalBrowser],
+  );
+
   if (!link) {
     return <dialog ref={dialogRef} closedby="any" className="email-dialog" aria-label="Email reader" />;
   }
-
-  const active = preview?.active ?? null;
 
   return (
     <dialog
@@ -103,9 +116,7 @@ export function EmailReaderModal({ link, bearerToken, onClose }: EmailReaderModa
             </h1>
             <div style={{ display: 'flex', gap: '0.4rem', flexShrink: 0 }}>
               <a
-                href={link.url}
-                target="_blank"
-                rel="noreferrer"
+                {...externalLinkProps(link.url, { target: externalBrowser })}
                 className="btn btn-sm"
                 style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}
               >
@@ -174,11 +185,11 @@ export function EmailReaderModal({ link, bearerToken, onClose }: EmailReaderModa
         </div>
 
         {active &&
-          (viewMode === 'html' && active.body_html ? (
+          (viewMode === 'html' && renderedHtml ? (
             <iframe
               className="email-html-frame"
               sandbox="allow-popups allow-popups-to-escape-sandbox"
-              srcDoc={active.body_html}
+              srcDoc={renderedHtml}
               title={active.subject}
             />
           ) : (
@@ -194,9 +205,7 @@ export function EmailReaderModal({ link, bearerToken, onClose }: EmailReaderModa
                     {active.extracted_links.map((el, idx) => (
                       <a
                         key={`${el.url}-${idx}`}
-                        href={el.url}
-                        target="_blank"
-                        rel="noreferrer"
+                        {...externalLinkProps(el.url, { target: externalBrowser })}
                         className="link-pill"
                       >
                         {el.label}

@@ -1,0 +1,47 @@
+{
+  "ownerActor": "human",
+  "ownerName": "Alex",
+  "selfEmails": ["alex@example.com"],
+  "gmailApiPath": "",
+  "monarchMcpPath": "",
+  "discordSignalBin": "",
+  "publicUrl": "https://taskmaster.example.ts.net:10000",
+  "githubRepos": ["octocat/tasks", "octocat/app"],
+  "githubRepoRules": {
+    "octocat/app": {
+      "fixedArea": "projects",
+      "labelToComponent": true,
+      "defaultOwner": "agent"
+    },
+    "octocat/tasks": {
+      "fixedArea": null,
+      "labelToComponent": false,
+      "defaultOwner": "agent"
+    }
+  },
+  "areas": [
+    { "key": "workstation", "label": "Workstation", "kind": "work", "sort": 75 }
+  ],
+  "workspaces": [
+    { "path": "~/Code/taskmaster", "label": "taskmaster" },
+    { "path": "~/Code/app", "label": "app" },
+    { "path": "~", "label": "~ (home)" }
+  ],
+  "workspaceRules": [
+    {
+      "matchAreas": ["projects"],
+      "matchExternalRefSubstrings": ["octocat/app"],
+      "path": "~/Code/app",
+      "profile": "code"
+    }
+  ],
+  "gmailIntake": {
+    "excludedAreas": ["projects"],
+    "extraStopwords": [],
+    "extraSkipDomains": [],
+    "extraSkipSubjectPatterns": [],
+    "vendorDomainAliases": {
+      "example-utility.com": ["city power", "electric"]
+    }
+  }
+}

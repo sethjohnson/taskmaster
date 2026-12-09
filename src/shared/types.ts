@@ -29,7 +29,80 @@ export interface AreaRecord {
 export interface TaskLink {
   label: string;
   url: string;
-  kind?: 'url' | 'file' | 'discord' | 'gmail' | 'github' | 'commit';
+  kind?: 'url' | 'file' | 'discord' | 'gmail' | 'github' | 'commit' | 'mailto' | 'calendar';
+}
+
+export interface CalendarEventDiscrepancy {
+  kind: 'time_mismatch' | 'date_mismatch' | 'cancelled' | 'location_note';
+  summary: string;
+  email_url?: string | null;
+  email_subject?: string | null;
+  detected_at: string;
+}
+
+export interface CalendarEventRecord {
+  id: string;
+  calendar_id: string;
+  gcal_event_id: string;
+  summary: string;
+  description: string;
+  location: string;
+  start_at: string;
+  end_at: string;
+  all_day: boolean;
+  status: 'confirmed' | 'tentative' | 'cancelled';
+  html_link: string | null;
+  attachments: TaskLink[];
+  notes: string[];
+  discrepancy: CalendarEventDiscrepancy | null;
+  synced_at: string;
+}
+
+export interface UpsertCalendarEventInput {
+  calendar_id: string;
+  gcal_event_id: string;
+  summary: string;
+  description?: string;
+  location?: string;
+  start_at: string;
+  end_at: string;
+  all_day: boolean;
+  status?: 'confirmed' | 'tentative' | 'cancelled';
+  html_link?: string | null;
+}
+
+export type ChecklistItemKind = 'step' | 'decision';
+export type UnpackDetailLevel = 'light' | 'standard' | 'detailed';
+
+export interface DecisionOption {
+  key: string;
+  label: string;
+  title?: string | null;
+  done_when?: string | null;
+  note?: string | null;
+}
+
+export interface ChecklistAutoCheckProof {
+  gmail_msg_id?: string;
+  subject?: string;
+  from?: string | null;
+  gmail_url?: string;
+}
+
+export interface ChecklistAutoCheck {
+  kind: 'gmail';
+  query: string;
+  subject_regex?: string;
+  body_regex?: string;
+  timeout_hours?: number;
+  followup_label?: string;
+  followup_links?: TaskLink[];
+  on_match?: 'close' | 'review';
+  armed_at?: string | null;
+  expires_at?: string | null;
+  matched_at?: string | null;
+  matched_proof?: ChecklistAutoCheckProof | null;
+  timed_out_at?: string | null;
 }
 
 export interface ChecklistItem {
@@ -38,8 +111,68 @@ export interface ChecklistItem {
   label: string;
   checked: boolean;
   position: number;
+  kind?: ChecklistItemKind;
+  options?: DecisionOption[] | null;
+  selected_option?: string | null;
+  when_decision_id?: string | null;
+  when_option?: string | null;
+  links?: TaskLink[];
+  auto_check?: ChecklistAutoCheck | null;
+  child_task_id?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface ChecklistItemInput {
+  id?: string;
+  key?: string;
+  label: string;
+  checked?: boolean;
+  position?: number;
+  kind?: ChecklistItemKind;
+  options?: DecisionOption[] | null;
+  selected_option?: string | null;
+  when_decision_id?: string | null;
+  when_decision_key?: string | null;
+  when_option?: string | null;
+  links?: TaskLink[];
+  auto_check?: ChecklistAutoCheck | null;
+  child_task_id?: string | null;
+}
+
+export interface UnpackPlanDraft {
+  guidance: string;
+  done_when: string | null;
+  links: TaskLink[];
+  checklist: ChecklistItemInput[];
+  detail_level: UnpackDetailLevel;
+  model?: string | null;
+  used_gmail_context?: boolean;
+  used_monarch_context?: boolean;
+}
+
+export interface UnpackStepInput {
+  mode?: 'empty' | 'ollama';
+  detail_level?: UnpackDetailLevel;
+  plan_today?: boolean;
+  include_gmail_context?: boolean;
+  include_monarch_context?: boolean;
+  actor?: string;
+  client_mutation_id?: string;
+}
+
+export interface ReplanTaskInput {
+  detail_level?: UnpackDetailLevel;
+  replace_checklist?: boolean;
+  include_gmail_context?: boolean;
+  include_monarch_context?: boolean;
+  actor?: string;
+}
+
+export interface FoldBackInput {
+  preserve_notes?: boolean;
+  actor?: string;
+  client_mutation_id?: string;
 }
 
 export interface AgentLease {
@@ -102,6 +235,8 @@ export interface TaskView extends TaskRecord {
   lease: AgentLease | null;
   is_overdue: boolean;
   is_available: boolean;
+  review_note?: string | null;
+  review_previous_status?: TaskStatus | null;
 }
 
 export interface CreateTaskInput {
@@ -131,7 +266,7 @@ export interface CreateTaskInput {
   recurrence_mode?: RecurrenceMode | null;
   done_when?: string | null;
   links?: TaskLink[];
-  checklist?: string[];
+  checklist?: Array<string | ChecklistItemInput>;
   blocked_by?: string[];
   actor?: string;
 }
@@ -158,6 +293,7 @@ export interface UpdateTaskInput {
   recurrence_mode?: RecurrenceMode | null;
   done_when?: string | null;
   links?: TaskLink[];
+  checklist?: Array<string | ChecklistItemInput>;
   ext_updated_at?: string | null;
   ext_snapshot_json?: string | null;
   actor?: string;
@@ -186,6 +322,7 @@ export interface CompleteTaskInput {
   client_mutation_id?: string;
   status?: 'done' | 'wont_do';
   close_reason?: 'completed' | 'not_planned' | 'duplicate';
+  cascade_children?: 'close' | 'detach';
   actor?: string;
   proof?: Record<string, unknown> | null;
   note?: string;

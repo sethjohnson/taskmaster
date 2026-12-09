@@ -11,7 +11,7 @@ async function startTestServer(options?: { allowedTailscaleUser?: string; static
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-api-test-'));
   const db = openDatabase(path.join(dir, 'test.db'));
   const store = new TaskStore(db, { logsDir: path.join(dir, 'logs') });
-  const { token } = store.createAuthToken('test', 'human', ['read', 'write', 'admin']);
+  const { token } = store.createAuthToken('test', 'owner', ['read', 'write', 'admin']);
   const { server, sse } = createApp({
     store,
     staticDir: options?.staticDir,

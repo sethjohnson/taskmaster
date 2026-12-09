@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import type http from 'node:http';
 import path from 'node:path';
 import type { TaskStore } from '../db/store.ts';
+import { getOwnerActor } from './config.ts';
 
 export interface AuthContext {
   actor: string;
@@ -28,7 +29,7 @@ export function ensureLocalTokenFile(store: TaskStore, tokenPath: string): strin
     }
   }
   fs.mkdirSync(path.dirname(tokenPath), { recursive: true, mode: 0o700 });
-  const { token } = store.createAuthToken('local-cli', 'human', ['read', 'write', 'admin']);
+  const { token } = store.createAuthToken('local-cli', getOwnerActor(), ['read', 'write', 'admin']);
   fs.writeFileSync(tokenPath, `${token}\n`, { mode: 0o600 });
   return token;
 }

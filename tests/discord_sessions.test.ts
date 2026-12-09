@@ -22,9 +22,13 @@ test('suggestWorkspaceForTask, suggestProfileForTask, and scoreSessionForTask ra
     source_kind: 'local' as const,
     title: 'Pennymac Loan Services',
   };
-  assert.equal(suggestProfileForTask(moveTask), 'logistics');
+  const sampleRules = [
+    { matchAreas: ['move', 'admin'], path: path.join(os.homedir(), 'admin'), profile: 'logistics' },
+    { matchAreas: ['projects'], matchExternalRefSubstrings: ['octocat/app'], path: path.join(os.homedir(), 'Code', 'app'), profile: 'code' },
+  ];
+  assert.equal(suggestProfileForTask(moveTask, sampleRules), 'logistics');
   assert.equal(
-    suggestWorkspaceForTask(moveTask, (p) => p.endsWith('/admin')),
+    suggestWorkspaceForTask(moveTask, (p) => p.endsWith('/admin'), sampleRules),
     path.join(os.homedir(), 'admin'),
   );
 
@@ -35,9 +39,9 @@ test('suggestWorkspaceForTask, suggestProfileForTask, and scoreSessionForTask ra
     source_kind: 'github' as const,
     title: 'Fix roof overhang snap',
   };
-  assert.equal(suggestProfileForTask(fwTask), 'code');
+  assert.equal(suggestProfileForTask(fwTask, sampleRules), 'code');
   assert.equal(
-    suggestWorkspaceForTask(fwTask, (p) => p.endsWith('/Code/app')),
+    suggestWorkspaceForTask(fwTask, (p) => p.endsWith('/Code/app'), sampleRules),
     path.join(os.homedir(), 'Code', 'app'),
   );
 
@@ -104,7 +108,7 @@ test('Discord session API routes list, start, link (resume), and unlink threads 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-discord-api-'));
   const db = openDatabase(path.join(dir, 'test.db'));
   const store = new TaskStore(db, { logsDir: path.join(dir, 'logs') });
-  const { token } = store.createAuthToken('test', 'human', ['read', 'write']);
+  const { token } = store.createAuthToken('test', 'owner', ['read', 'write']);
 
   const task = store.createTask({
     title: 'Check Kickstarter LEGO Gameboy',

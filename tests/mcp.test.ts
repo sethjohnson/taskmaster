@@ -10,7 +10,7 @@ import { TaskStore } from '../src/db/store.ts';
 import { AlertRouter } from '../src/server/alerts.ts';
 import { createApp } from '../src/server/app.ts';
 
-test('MCP server exposes 8 tools and executes full claim/handoff/review/complete cycle', async () => {
+test('MCP server exposes 11 tools and executes full update/claim/handoff/review/complete/unpack cycle', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-mcp-test-'));
   const db = openDatabase(path.join(dir, 'test.db'));
   const store = new TaskStore(db, { logsDir: path.join(dir, 'logs') });
@@ -40,18 +40,21 @@ test('MCP server exposes 8 tools and executes full claim/handoff/review/complete
   try {
     await client.connect(transport);
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 8);
+    assert.equal(tools.length, 11);
     assert.deepEqual(
       tools.map((t) => t.name).sort(),
       [
         'tm_capture',
         'tm_claim',
         'tm_complete',
+        'tm_fold_subtask',
         'tm_get_task',
         'tm_handoff',
         'tm_heartbeat',
         'tm_list_ready',
         'tm_submit_review',
+        'tm_unpack_step',
+        'tm_update_task',
       ],
     );
 
@@ -70,6 +73,27 @@ test('MCP server exposes 8 tools and executes full claim/handoff/review/complete
 
     const ready = await client.callTool({ name: 'tm_list_ready', arguments: { view: 'ready' } });
     assert.match((ready.content as Array<{ text: string }>)[0].text, /Run backup audit/);
+
+    const updated = await client.callTool({
+      name: 'tm_update_task',
+      arguments: {
+        ref,
+        checklist: [
+          {
+            key: 'mode',
+            kind: 'decision',
+            label: 'Decide: dry-run or full audit',
+            options: [
+              { key: 'dry', label: 'Dry run' },
+              { key: 'full', label: 'Full audit' },
+            ],
+          },
+          { label: 'Mount backup drive' },
+          { label: 'Run full verify', when_decision_key: 'mode', when_option: 'full' },
+        ],
+      },
+    });
+    assert.match((updated.content as Array<{ text: string }>)[0].text, /"kind": "decision"/);
 
     await client.callTool({
       name: 'tm_claim',

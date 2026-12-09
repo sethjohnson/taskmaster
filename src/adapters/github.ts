@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import { promisify } from 'node:util';
 import type { TaskStore } from '../db/store.ts';
+import { getGithubRepoRules, type GitHubRepoRule } from '../server/config.ts';
 import type { OwnerType, TaskSize, TaskStatus, TaskView } from '../shared/types.ts';
 
 const execFileAsync = promisify(execFile);
@@ -33,25 +34,6 @@ export function defaultGhRunner(ghBin = resolveGhBin()): GhRunner {
   };
 }
 
-interface RepoRule {
-  fixedArea: string | null;
-  labelToComponent: boolean;
-  defaultOwner: OwnerType;
-}
-
-const REPO_RULES: Record<string, RepoRule> = {
-  'octocat/app': {
-    fixedArea: 'projects',
-    labelToComponent: true,
-    defaultOwner: 'agent',
-  },
-  'octocat/tasks': {
-    fixedArea: null,
-    labelToComponent: false,
-    defaultOwner: 'agent',
-  },
-};
-
 interface MappedIssueFields {
   title: string;
   body: string;
@@ -68,8 +50,10 @@ export function mapGitHubIssueToTaskFields(
   repo: string,
   issue: GhIssueItem,
   hasArea: (key: string) => boolean,
+  repoRules?: Record<string, GitHubRepoRule>,
 ): MappedIssueFields {
-  const rule = REPO_RULES[repo] ?? {
+  const rules = repoRules ?? getGithubRepoRules();
+  const rule = rules[repo] ?? {
     fixedArea: null,
     labelToComponent: false,
     defaultOwner: 'agent' as OwnerType,

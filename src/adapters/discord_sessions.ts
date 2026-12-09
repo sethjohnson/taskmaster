@@ -2,8 +2,20 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { fetchMonarchContextForTask, type MonarchReaderDeps } from './monarch.ts';
 import { StoreError, type TaskStore } from '../db/store.ts';
+import {
+  getConfiguredWorkspaces,
+  getOwnerActor,
+  getWorkspaceRules,
+  type WorkspaceMatchRule,
+} from '../server/config.ts';
 import type { TaskLink, TaskView } from '../shared/types.ts';
+import {
+  getActiveDecisionOption,
+  isDecisionItem,
+  resolveEffectiveTaskFields,
+} from '../shared/decisions.ts';
 
 export interface OpenAcpSessionItem {
   agentName: string;
@@ -42,6 +54,7 @@ export interface DiscordSessionDeps {
   callDaemon?: (payload: Record<string, unknown>, timeoutMs?: number) => Promise<Record<string, unknown>>;
   guildId?: string | null;
   existsSync?: (p: string) => boolean;
+  monarchReader?: MonarchReaderDeps;
 }
 
 const DEFAULT_SOCKET_PATH = path.join(
@@ -68,17 +81,6 @@ const DEFAULT_SETTINGS_PATH = path.join(
   'discord-adapter',
   'settings.json',
 );
-
-const KNOWN_WORKSPACES: Array<{ path: string; label: string }> = [
-  { path: path.join(os.homedir(), 'Code', 'taskmaster'), label: 'taskmaster' },
-  { path: path.join(os.homedir(), 'Code', 'app'), label: 'app' },
-  { path: path.join(os.homedir(), 'openacp-workspace'), label: 'openacp-workspace' },
-  { path: path.join(os.homedir(), 'admin'), label: 'admin' },
-  { path: path.join(os.homedir(), 'travel'), label: 'travel' },
-  { path: path.join(os.homedir(), 'servers'), label: 'servers' },
-  { path: path.join(os.homedir(), 'it-admin'), label: 'it-admin' },
-  { path: os.homedir(), label: '~ (home)' },
-];
 
 export function callSessionPickerSocket(
   payload: Record<string, unknown>,
@@ -155,7 +157,7 @@ export function listAvailableWorkspaces(
 ): WorkspaceOption[] {
   const seen = new Set<string>();
   const out: WorkspaceOption[] = [];
-  for (const w of KNOWN_WORKSPACES) {
+  for (const w of getConfiguredWorkspaces()) {
     if (seen.has(w.path)) continue;
     try {
       if (existsSync(w.path)) {
@@ -175,6 +177,7 @@ export function listAvailableWorkspaces(
 export function suggestWorkspaceForTask(
   task: Pick<TaskView, 'area' | 'component' | 'external_ref' | 'title'>,
   existsSync: (p: string) => boolean = (p) => fs.existsSync(p),
+  rules: WorkspaceMatchRule[] = getWorkspaceRules(),
 ): string {
   const home = os.homedir();
   const area = (task.area ?? '').toLowerCase();
@@ -183,18 +186,16 @@ export function suggestWorkspaceForTask(
   const title = task.title.toLowerCase();
 
   let candidate = home;
-  if (area === 'projects' || comp === 'projects' || ext.includes('octocat/app')) {
-    candidate = path.join(home, 'Code', 'app');
-  } else if (comp === 'taskmaster' || title.includes('taskmaster')) {
-    candidate = path.join(home, 'Code', 'taskmaster');
-  } else if (area === 'openacp' || comp === 'openacp' || title.includes('openacp')) {
-    candidate = path.join(home, 'openacp-workspace');
-  } else if (area === 'move' || area === 'admin' || comp === 'move' || comp === 'admin') {
-    candidate = path.join(home, 'admin');
-  } else if (area.includes('travel') || comp.includes('travel') || title.includes('travel')) {
-    candidate = path.join(home, 'travel');
-  } else if (area === 'servers' || area === 'servers') {
-    candidate = path.join(home, 'servers');
+  for (const rule of rules) {
+    const matched =
+      (rule.matchAreas?.some((a) => a.toLowerCase() === area) ?? false) ||
+      (rule.matchComponents?.some((c) => c.toLowerCase() === comp) ?? false) ||
+      (rule.matchExternalRefSubstrings?.some((s) => ext.includes(s.toLowerCase())) ?? false) ||
+      (rule.matchTitleSubstrings?.some((s) => title.includes(s.toLowerCase())) ?? false);
+    if (matched) {
+      candidate = rule.path;
+      break;
+    }
   }
 
   try {
@@ -205,16 +206,20 @@ export function suggestWorkspaceForTask(
   return home;
 }
 
-export function suggestProfileForTask(task: Pick<TaskView, 'area' | 'component' | 'source_kind'>): string {
+export function suggestProfileForTask(
+  task: Pick<TaskView, 'area' | 'component' | 'source_kind'>,
+  rules: WorkspaceMatchRule[] = getWorkspaceRules(),
+): string {
   const area = (task.area ?? '').toLowerCase();
   const comp = (task.component ?? '').toLowerCase();
-  if (
-    area === 'move' ||
-    area === 'admin' ||
-    area === 'errands' ||
-    area.includes('travel') ||
-    comp === 'move'
-  ) {
+  for (const rule of rules) {
+    if (!rule.profile) continue;
+    const matched =
+      (rule.matchAreas?.some((a) => a.toLowerCase() === area) ?? false) ||
+      (rule.matchComponents?.some((c) => c.toLowerCase() === comp) ?? false);
+    if (matched) return rule.profile;
+  }
+  if (area === 'move' || area === 'admin' || area === 'errands' || area === 'travel' || comp === 'move') {
     return 'logistics';
   }
   return 'code';
@@ -262,12 +267,19 @@ export function scoreSessionForTask(session: OpenAcpSessionItem, task: TaskView 
   return score;
 }
 
-export function buildTaskBrief(task: TaskView, extraPrompt?: string): string {
+export function buildTaskBrief(
+  task: TaskView,
+  extraPrompt?: string,
+  parentTask?: TaskView | null,
+  monarchSummary?: string | null,
+): string {
+  const effective = resolveEffectiveTaskFields(task);
   const lines: string[] = [];
   const headerRef = task.external_ref ? `${task.external_ref} (#${task.num})` : `Task #${task.num}`;
-  lines.push(`**${headerRef}: ${task.title}**`);
+  lines.push(`**${headerRef}: ${effective.title}**`);
 
   const meta: string[] = [];
+  if (parentTask) meta.push(`Sub-task of #${parentTask.num}: ${parentTask.title}`);
   if (task.area) meta.push(`Area: ${task.area}${task.component ? `/${task.component}` : ''}`);
   if (task.deadline_at) meta.push(`Due: ${task.deadline_at.slice(0, 10)}`);
   if (task.planned_for) meta.push(`Planned: ${task.planned_for.slice(0, 10)}`);
@@ -278,16 +290,71 @@ export function buildTaskBrief(task: TaskView, extraPrompt?: string): string {
     lines.push(task.notes.trim().slice(0, 900));
   }
 
-  if (task.done_when) {
+  if (parentTask) {
+    const parentContext: string[] = [];
+    if (parentTask.notes.trim()) {
+      parentContext.push(parentTask.notes.trim().slice(0, 600));
+    }
+    const parentNonDiscordLinks = parentTask.links.filter(
+      (l) => l.kind !== 'discord' && !l.url.includes('discord.com/channels/'),
+    );
+    if (parentNonDiscordLinks.length > 0) {
+      parentContext.push(
+        `Parent links: ${parentNonDiscordLinks.map((l) => `[${l.label || l.url}](${l.url})`).join(' · ')}`,
+      );
+    }
+    if (parentContext.length > 0) {
+      lines.push('');
+      lines.push(`**Parent Context (#${parentTask.num} ${parentTask.title}):**`);
+      lines.push(...parentContext);
+    }
+  }
+
+  if (monarchSummary && monarchSummary.trim()) {
     lines.push('');
-    lines.push(`**Done when:** ${task.done_when}`);
+    lines.push('**Live Monarch Financial Context (read-only):**');
+    lines.push(monarchSummary.trim());
+  }
+
+  if (effective.done_when) {
+    lines.push('');
+    lines.push(`**Done when:** ${effective.done_when}`);
   }
 
   if (task.checklist.length > 0) {
     lines.push('');
     lines.push('**Checklist:**');
-    for (const item of task.checklist.slice(0, 12)) {
-      lines.push(`- [${item.checked ? 'x' : ' '}] ${item.label}`);
+    const byId = new Map(task.checklist.map((c) => [c.id, c]));
+    for (const item of task.checklist.slice(0, 16)) {
+      const linkSuffix =
+        item.links && item.links.length > 0
+          ? ` — ${item.links.map((l) => `[${l.label || l.url}](${l.url})`).join(' · ')}`
+          : '';
+      if (isDecisionItem(item)) {
+        const active = getActiveDecisionOption(item);
+        const opts = (item.options ?? [])
+          .map((o) => (o.key === item.selected_option ? `[${o.label}]` : o.label))
+          .join(' / ');
+        lines.push(
+          `- [${active ? 'x' : '?'}] **Decision:** ${item.label} (${opts})${active ? ` → ${active.label}` : ''}${linkSuffix}`,
+        );
+      } else if (item.when_decision_id) {
+        const parent = byId.get(item.when_decision_id);
+        const optLabel =
+          item.when_option === '*'
+            ? 'any branch'
+            : parent?.options?.find((o) => o.key === item.when_option)?.label ?? item.when_option ?? '';
+        const isActive =
+          parent &&
+          (item.when_option === '*'
+            ? Boolean(parent.selected_option)
+            : parent.selected_option === item.when_option);
+        lines.push(
+          `  - [${item.checked ? 'x' : ' '}] (${optLabel}${isActive ? '' : ', inactive'}) ${item.label}${linkSuffix}`,
+        );
+      } else {
+        lines.push(`- [${item.checked ? 'x' : ' '}] ${item.label}${linkSuffix}`);
+      }
     }
   }
 
@@ -432,7 +499,7 @@ export async function linkDiscordSessionToTask(
     kind: 'discord',
   });
 
-  const actor = input.actor ?? 'human';
+  const actor = input.actor ?? getOwnerActor();
   const updatedTask = store.updateTask(task.id, {
     links: updatedLinks,
     actor,
@@ -477,7 +544,25 @@ export async function startDiscordSessionForTask(
   const profile = input.profile?.trim() || suggestProfileForTask(task);
   const title = (input.title?.trim() || `#${task.num} ${task.title}`).slice(0, 92);
   const sendBrief = input.send_brief !== false;
-  const brief = sendBrief ? buildTaskBrief(task, input.prompt) : (input.prompt?.trim() ?? '');
+  let parentTask: TaskView | null = null;
+  if (task.parent_id) {
+    try {
+      parentTask = store.getTask(task.parent_id);
+    } catch {
+      parentTask = null;
+    }
+  }
+  const monarchSnap = sendBrief
+    ? await fetchMonarchContextForTask({
+        task,
+        parentTask,
+        mode: 'compact',
+        deps: deps.monarchReader,
+      })
+    : null;
+  const brief = sendBrief
+    ? buildTaskBrief(task, input.prompt, parentTask, monarchSnap?.summary ?? null)
+    : (input.prompt?.trim() ?? '');
 
   const res = await callDaemon(
     {
@@ -508,7 +593,7 @@ export async function startDiscordSessionForTask(
     kind: 'discord',
   });
 
-  const actor = input.actor ?? 'human';
+  const actor = input.actor ?? getOwnerActor();
   const updatedTask = store.updateTask(task.id, {
     links: updatedLinks,
     actor,
@@ -537,7 +622,7 @@ export function unlinkDiscordLinkFromTask(
   store: TaskStore,
   taskRef: string,
   url: string,
-  actor = 'human',
+  actor = getOwnerActor(),
 ): TaskView {
   const task = store.getTask(taskRef);
   const updatedLinks = task.links.filter((l) => l.url !== url);

@@ -1,9 +1,12 @@
 import os from 'node:os';
 import path from 'node:path';
+import { syncGoogleCalendar } from '../adapters/calendar.ts';
 import { processExtPushQueue, syncGitHubRepos } from '../adapters/github.ts';
 import { runGmailVerification } from '../adapters/verifier.ts';
 import { openDatabase } from '../db/schema.ts';
 import { TaskStore } from '../db/store.ts';
+import { DEFAULT_AUTO_CHECK_TIMEOUT_HOURS, getVisibleAutoCheckItems } from '../shared/autoCheck.ts';
+import { getDiscordSignalBin, getGithubRepos, getPublicUrl } from './config.ts';
 import { AlertRouter } from './alerts.ts';
 import { createApp } from './app.ts';
 import { ensureLocalTokenFile } from './auth.ts';
@@ -23,12 +26,12 @@ const store = new TaskStore(db, { logsDir: LOGS_DIR });
 ensureLocalTokenFile(store, TOKEN_PATH);
 
 const alerts = new AlertRouter({
-  discordSignalBin: process.env.TASKMASTER_DISCORD_SIGNAL_BIN,
+  discordSignalBin: getDiscordSignalBin(),
   discordThread: process.env.TASKMASTER_DISCORD_THREAD ?? 'Taskmaster Alerts',
   ntfyUrl: process.env.TASKMASTER_NTFY_URL,
   ntfyToken: process.env.TASKMASTER_NTFY_TOKEN,
   ntfyClickUrl: process.env.TASKMASTER_NTFY_CLICK_URL,
-  taskmasterPublicUrl: process.env.TASKMASTER_PUBLIC_URL,
+  taskmasterPublicUrl: getPublicUrl(),
 });
 
 const sse = new SseHub();
@@ -37,10 +40,7 @@ sse.startKeepalive();
 const STATIC_DIR =
   process.env.TASKMASTER_STATIC_DIR ?? path.resolve(import.meta.dirname, '../../dist/web');
 
-const GITHUB_REPOS = (process.env.TASKMASTER_GITHUB_REPOS ?? 'octocat/tasks,octocat/app')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
+const GITHUB_REPOS = getGithubRepos();
 const SYNC_INTERVAL_MS = Number.parseInt(process.env.TASKMASTER_ADAPTER_MS ?? '300000', 10);
 
 const { server } = createApp({
@@ -64,6 +64,11 @@ const adapterTimer = setInterval(() => {
         await syncGitHubRepos(store, GITHUB_REPOS);
       }
       await runGmailVerification(store, { alerts });
+      try {
+        await syncGoogleCalendar(store);
+      } catch (calErr) {
+        console.error('Background Google Calendar sync error:', calErr);
+      }
     } catch (err) {
       console.error('Background adapter sync error:', err);
     }
@@ -71,17 +76,46 @@ const adapterTimer = setInterval(() => {
 }, SYNC_INTERVAL_MS);
 adapterTimer.unref();
 
+// Kick off an initial non-blocking calendar sync on startup
+void syncGoogleCalendar(store).catch((calErr) => {
+  console.error('Initial Google Calendar sync error:', calErr);
+});
+
 const sweepTimer = setInterval(() => {
-  try {
-    const expired = store.sweepExpiredLeases();
-    for (const task of expired) {
-      console.log(`Swept expired agent lease on #${task.num}`);
-      void alerts.onLeaseExpired(task);
+  void (async () => {
+    try {
+      const expired = store.sweepExpiredLeases();
+      for (const task of expired) {
+        console.log(`Swept expired agent lease on #${task.num}`);
+        void alerts.onLeaseExpired(task);
+      }
+
+      // Before timing out any expired soft-finish auto-checks, run one final Gmail check
+      const nowMs = Date.now();
+      const dueAutoTasks = store.listTasks({ view: 'all' }).filter((t) =>
+        getVisibleAutoCheckItems(t.checklist).some(
+          (i) => !i.checked && i.auto_check?.armed_at && i.auto_check?.expires_at && new Date(i.auto_check.expires_at).getTime() <= nowMs,
+        ),
+      );
+      for (const t of dueAutoTasks) {
+        try {
+          await runGmailVerification(store, { alerts, taskRef: t.id });
+        } catch (err) {
+          console.error(`Final Gmail auto-check before timeout failed on #${t.num}:`, err);
+        }
+      }
+      const woken = store.sweepExpiredAutoChecks();
+      for (const entry of woken) {
+        const hrs = entry.item.auto_check?.timeout_hours ?? DEFAULT_AUTO_CHECK_TIMEOUT_HOURS;
+        console.log(`Reawakened #${entry.task.num} after ${hrs}h auto-check timeout`);
+        void alerts.onAutoCheckTimedOut(entry.task, entry.item.label, hrs);
+      }
+
+      void alerts.checkDueDeadlines(store);
+    } catch (err) {
+      console.error('Sweep error:', err);
     }
-    void alerts.checkDueDeadlines(store);
-  } catch (err) {
-    console.error('Lease sweep error:', err);
-  }
+  })();
 }, SWEEP_INTERVAL_MS);
 sweepTimer.unref();
 

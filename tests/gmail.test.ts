@@ -69,7 +69,7 @@ test('GET /api/gmail/preview fetches message body and extracted links with auth'
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-gmail-test-'));
   const db = openDatabase(path.join(dir, 'test.db'));
   const store = new TaskStore(db, { logsDir: path.join(dir, 'logs') });
-  const { token } = store.createAuthToken('test', 'human', ['read', 'write']);
+  const { token } = store.createAuthToken('test', 'owner', ['read', 'write']);
 
   const fakeGmail = {
     searchMessages: async () => ({

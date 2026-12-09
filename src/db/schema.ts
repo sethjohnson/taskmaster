@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { getConfiguredAreas } from '../server/config.ts';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 8;
 
 const MIGRATION_V1 = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -186,9 +187,8 @@ const DEFAULT_AREAS: Array<[string, string, 'life' | 'work', number]> = [
   ['travel', 'Travel', 'life', 50],
   ['health', 'Health', 'life', 60],
   ['dev', 'Dev', 'work', 70],
-  ['openacp', 'OpenACP', 'work', 80],
-  ['servers', 'Servers', 'work', 90],
-  ['projects', 'Projects', 'work', 100],
+  ['servers', 'Servers', 'work', 80],
+  ['projects', 'Projects', 'work', 90],
 ];
 
 function ensureTaskColumn(db: DatabaseSync, column: string, definition: string): void {
@@ -196,6 +196,70 @@ function ensureTaskColumn(db: DatabaseSync, column: string, definition: string):
   if (!cols.some((c) => c.name === column)) {
     db.exec(`ALTER TABLE tasks ADD COLUMN ${column} ${definition}`);
   }
+}
+
+function ensureChecklistColumn(db: DatabaseSync, column: string, definition: string): void {
+  const cols = db.prepare('PRAGMA table_info(checklist_items)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE checklist_items ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+function applyV4Migration(db: DatabaseSync): void {
+  ensureChecklistColumn(db, 'kind', "TEXT NOT NULL DEFAULT 'step'");
+  ensureChecklistColumn(db, 'options_json', 'TEXT');
+  ensureChecklistColumn(db, 'selected_option', 'TEXT');
+  ensureChecklistColumn(
+    db,
+    'when_decision_id',
+    'TEXT REFERENCES checklist_items(id) ON DELETE CASCADE',
+  );
+  ensureChecklistColumn(db, 'when_option', 'TEXT');
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_checklist_when ON checklist_items(when_decision_id, when_option)',
+  );
+}
+
+function applyV5Migration(db: DatabaseSync): void {
+  ensureChecklistColumn(db, 'links_json', "TEXT NOT NULL DEFAULT '[]'");
+}
+
+function applyV6Migration(db: DatabaseSync): void {
+  ensureChecklistColumn(db, 'auto_check_json', 'TEXT');
+}
+
+function applyV7Migration(db: DatabaseSync): void {
+  ensureChecklistColumn(db, 'child_task_id', 'TEXT REFERENCES tasks(id) ON DELETE SET NULL');
+  db.exec(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_checklist_child_task ON checklist_items(child_task_id) WHERE child_task_id IS NOT NULL',
+  );
+}
+
+const MIGRATION_V8 = `
+CREATE TABLE IF NOT EXISTS calendar_events (
+  id TEXT PRIMARY KEY,
+  calendar_id TEXT NOT NULL,
+  gcal_event_id TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  location TEXT NOT NULL DEFAULT '',
+  start_at TEXT NOT NULL,
+  end_at TEXT NOT NULL,
+  all_day INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'confirmed',
+  html_link TEXT,
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  notes_json TEXT NOT NULL DEFAULT '[]',
+  discrepancy_json TEXT,
+  synced_at TEXT NOT NULL,
+  UNIQUE(calendar_id, gcal_event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cal_events_start ON calendar_events(start_at);
+`;
+
+function applyV8Migration(db: DatabaseSync): void {
+  db.exec(MIGRATION_V8);
 }
 
 function applyV3Migration(db: DatabaseSync): void {
@@ -212,19 +276,15 @@ function applyV3Migration(db: DatabaseSync): void {
   for (const [key, label, kind, sort] of DEFAULT_AREAS) {
     insertArea.run(key, label, kind, sort);
   }
+  for (const [idx, extra] of getConfiguredAreas().entries()) {
+    insertArea.run(extra.key, extra.label, extra.kind, extra.sort ?? 100 + idx * 10);
+  }
 
   // Normalize inbox pseudo-area to unassigned ('')
   db.exec("UPDATE tasks SET area = '' WHERE area = 'inbox'");
   // Normalize shopping -> errands with explicit list flag
   db.exec("UPDATE tasks SET is_list = 1 WHERE area IN ('errands', 'shopping')");
   db.exec("UPDATE tasks SET area = 'errands' WHERE area = 'shopping'");
-  // Move repo component sub-areas out of top-level areas into component column
-  db.exec(
-    "UPDATE tasks SET component = area, area = 'projects' WHERE external_ref LIKE 'octocat/app#%' AND area != 'projects' AND area != ''",
-  );
-  db.exec(
-    "UPDATE tasks SET area = 'projects' WHERE external_ref LIKE 'octocat/app#%' AND (area = '' OR area IS NULL)",
-  );
 }
 
 export function openDatabase(dbPath: string): DatabaseSync {
@@ -248,6 +308,11 @@ export function migrateDatabase(db: DatabaseSync): void {
   if (!row) {
     db.exec(MIGRATION_V2);
     applyV3Migration(db);
+    applyV4Migration(db);
+    applyV5Migration(db);
+    applyV6Migration(db);
+    applyV7Migration(db);
+    applyV8Migration(db);
     db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(
       String(SCHEMA_VERSION),
     );
@@ -260,6 +325,21 @@ export function migrateDatabase(db: DatabaseSync): void {
   }
   if (currentVersion < 3) {
     applyV3Migration(db);
+  }
+  if (currentVersion < 4) {
+    applyV4Migration(db);
+  }
+  if (currentVersion < 5) {
+    applyV5Migration(db);
+  }
+  if (currentVersion < 6) {
+    applyV6Migration(db);
+  }
+  if (currentVersion < 7) {
+    applyV7Migration(db);
+  }
+  if (currentVersion < 8) {
+    applyV8Migration(db);
   }
   if (currentVersion < SCHEMA_VERSION) {
     db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(

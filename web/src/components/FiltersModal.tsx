@@ -6,6 +6,10 @@ export type ScopeFilter = 'all' | 'life' | 'work';
 interface FiltersModalProps {
   open: boolean;
   scope: ScopeFilter;
+  surfaceInboxInViews: boolean;
+  inboxCount: number;
+  surfaceReviewInViews: boolean;
+  reviewCount: number;
   areaFilter: string | null;
   componentFilter: string | null;
   tagFilter: string | null;
@@ -16,6 +20,8 @@ interface FiltersModalProps {
   components: Array<{ name: string; count: number }>;
   tags: Array<{ name: string; count: number }>;
   onChangeScope: (scope: ScopeFilter) => void;
+  onChangeSurfaceInbox: (enabled: boolean) => void;
+  onChangeSurfaceReview: (enabled: boolean) => void;
   onChangeArea: (area: string | null) => void;
   onChangeComponent: (comp: string | null) => void;
   onChangeTag: (tag: string | null) => void;
@@ -28,6 +34,10 @@ interface FiltersModalProps {
 export function FiltersModal({
   open,
   scope,
+  surfaceInboxInViews,
+  inboxCount,
+  surfaceReviewInViews,
+  reviewCount,
   areaFilter,
   componentFilter,
   tagFilter,
@@ -38,6 +48,8 @@ export function FiltersModal({
   components,
   tags,
   onChangeScope,
+  onChangeSurfaceInbox,
+  onChangeSurfaceReview,
   onChangeArea,
   onChangeComponent,
   onChangeTag,
@@ -99,6 +111,46 @@ export function FiltersModal({
                 {s === 'all' ? 'All' : s === 'life' ? 'Life' : 'Work'}
               </button>
             ))}
+          </div>
+        </div>
+
+        <div className="field">
+          <label>Unapproved Inbox Items</label>
+          <div className="chip-wrap">
+            <button
+              type="button"
+              className={`chip${surfaceInboxInViews ? ' active' : ''}`}
+              onClick={() => onChangeSurfaceInbox(true)}
+            >
+              Show in views{inboxCount > 0 ? ` (${inboxCount})` : ''}
+            </button>
+            <button
+              type="button"
+              className={`chip${!surfaceInboxInViews ? ' active' : ''}`}
+              onClick={() => onChangeSurfaceInbox(false)}
+            >
+              Inbox tab only
+            </button>
+          </div>
+        </div>
+
+        <div className="field">
+          <label>Tentatively Completed Items</label>
+          <div className="chip-wrap">
+            <button
+              type="button"
+              className={`chip${surfaceReviewInViews ? ' active' : ''}`}
+              onClick={() => onChangeSurfaceReview(true)}
+            >
+              Show in views{reviewCount > 0 ? ` (${reviewCount})` : ''}
+            </button>
+            <button
+              type="button"
+              className={`chip${!surfaceReviewInViews ? ' active' : ''}`}
+              onClick={() => onChangeSurfaceReview(false)}
+            >
+              Waiting &amp; Review only
+            </button>
           </div>
         </div>
 

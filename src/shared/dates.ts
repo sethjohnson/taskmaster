@@ -1,4 +1,4 @@
-import type { RecurrenceMode, TaskRecord } from './types.ts';
+import type { RecurrenceMode, TaskRecord, TaskStatus, TaskView } from './types.ts';
 
 /** Return YYYY-MM-DD in local time for a Date or ISO string. */
 export function toLocalDateKey(input: Date | string = new Date()): string {
@@ -41,8 +41,15 @@ export function isTaskOverdue(task: Pick<TaskRecord, 'deadline_at' | 'status'>, 
 export function isTaskForToday(
   task: Pick<TaskRecord, 'defer_at' | 'planned_for' | 'deadline_at' | 'status'>,
   nowIso: string,
+  options?: { includeTriage?: boolean; includeReview?: boolean },
 ): boolean {
-  if (task.status === 'done' || task.status === 'wont_do' || task.status === 'triage') {
+  if (task.status === 'done' || task.status === 'wont_do') {
+    return false;
+  }
+  if (task.status === 'in_review') {
+    return Boolean(options?.includeReview);
+  }
+  if (task.status === 'triage' && !options?.includeTriage) {
     return false;
   }
   if (!isTaskAvailable(task.defer_at, nowIso)) {
@@ -59,6 +66,76 @@ export function isTaskForToday(
     }
   }
   return false;
+}
+
+/** Determine target status when approving an Inbox (triage) task while preserving its schedule. */
+export function resolveApprovedStatus(
+  task: Pick<TaskRecord, 'defer_at'>,
+  nowIso: string,
+): 'ready' | 'deferred' {
+  return task.defer_at && !isTaskAvailable(task.defer_at, nowIso) ? 'deferred' : 'ready';
+}
+
+/** Determine target status when dismissing a tentative completion ('in_review') back to open. */
+export function resolveKeepOpenStatus(
+  task: Pick<TaskView, 'defer_at' | 'review_previous_status'>,
+  nowIso: string,
+): TaskStatus {
+  const prev = task.review_previous_status;
+  if (prev && prev !== 'in_review' && prev !== 'done' && prev !== 'wont_do') {
+    if (prev === 'deferred' && isTaskAvailable(task.defer_at, nowIso)) {
+      return 'ready';
+    }
+    return prev;
+  }
+  return resolveApprovedStatus(task, nowIso);
+}
+
+/** True if a child task should stay folded under its open parent in flat lists (Ready). */
+export function isChildTaskFolded(
+  task: Partial<Pick<TaskRecord, 'parent_id' | 'planned_for' | 'deadline_at'>>,
+  openParentIds: ReadonlySet<string>,
+): boolean {
+  if (!task.parent_id) return false;
+  if (!openParentIds.has(task.parent_id)) return false;
+  return !task.planned_for && !task.deadline_at;
+}
+
+/** Shared visibility check for Ready and Errands views with optional Inbox/Review surfacing. */
+export function isTaskInReadyView(
+  task: Pick<TaskRecord, 'status' | 'defer_at'> &
+    Partial<Pick<TaskRecord, 'parent_id' | 'planned_for' | 'deadline_at'>>,
+  nowIso: string,
+  options?: {
+    includeTriage?: boolean;
+    includeReview?: boolean;
+    hasOpenBlocker?: boolean;
+    openParentIds?: ReadonlySet<string>;
+  },
+): boolean {
+  if (options?.hasOpenBlocker) return false;
+  if (options?.openParentIds && isChildTaskFolded(task, options.openParentIds)) {
+    return false;
+  }
+  if (task.status === 'in_review') {
+    return Boolean(options?.includeReview);
+  }
+  const statusAllowed =
+    task.status === 'ready' ||
+    task.status === 'deferred' ||
+    (Boolean(options?.includeTriage) && task.status === 'triage');
+  if (!statusAllowed) return false;
+  return isTaskAvailable(task.defer_at, nowIso);
+}
+
+export function isTaskInErrandsView(
+  task: Pick<TaskRecord, 'status' | 'is_list' | 'area'>,
+  options?: { includeTriage?: boolean; includeReview?: boolean },
+): boolean {
+  if (task.status === 'done' || task.status === 'wont_do') return false;
+  if (task.status === 'triage' && !options?.includeTriage) return false;
+  if (task.status === 'in_review' && !options?.includeReview) return false;
+  return Boolean(task.is_list || task.area === 'errands');
 }
 
 interface ParsedRule {

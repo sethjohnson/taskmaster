@@ -1,4 +1,5 @@
 import type { TaskStore } from '../db/store.ts';
+import { getOwnerActor } from '../server/config.ts';
 import type { TaskLink, TaskStatus, TaskView } from '../shared/types.ts';
 
 export interface ParsedChecklistRow {
@@ -326,7 +327,7 @@ export function importChecklistMarkdown(
         tags: [row.section],
         status: schedule.status,
         owner_type: 'human',
-        assignee: schedule.status === 'waiting_on_human' ? 'human' : null,
+        assignee: schedule.status === 'waiting_on_human' ? getOwnerActor() : null,
         priority: schedule.priority,
         defer_at: schedule.defer_at,
         planned_for: schedule.planned_for,

@@ -22,6 +22,10 @@ function makeStore() {
 
 test('3-way GitHub merge preserves local workflow states and separates configured repo component', async () => {
   const { store, cleanup } = makeStore();
+  const prevRules = process.env.TASKMASTER_GITHUB_REPO_RULES;
+  process.env.TASKMASTER_GITHUB_REPO_RULES = JSON.stringify({
+    'octocat/app': { fixedArea: 'projects', labelToComponent: true, defaultOwner: 'agent' },
+  });
   try {
     let remoteTitle = 'Initial solver bug';
     let remoteUpdatedAt = '2026-12-01T01:00:00Z';
@@ -80,6 +84,8 @@ test('3-way GitHub merge preserves local workflow states and separates configure
     assert.equal(after.status, 'in_review');
     assert.equal(after.notes, 'Owner local review note');
   } finally {
+    if (prevRules === undefined) delete process.env.TASKMASTER_GITHUB_REPO_RULES;
+    else process.env.TASKMASTER_GITHUB_REPO_RULES = prevRules;
     cleanup();
   }
 });

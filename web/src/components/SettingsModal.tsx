@@ -1,5 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import type { AreaKind, AreaRecord } from '../../../src/shared/types.ts';
+import {
+  COLOR_MODE_OPTIONS,
+  useColorMode,
+  type ColorMode,
+} from '../colorMode.ts';
+import {
+  EXTERNAL_BROWSER_OPTIONS,
+  useExternalBrowserTarget,
+  type ExternalBrowserTarget,
+} from '../externalLinks.ts';
+import { useSurfaceInboxInViews, useSurfaceReviewInViews } from '../inboxSurface.ts';
 import type { ExtPushSummary, SyncStatus } from '../sync/engine.ts';
 
 interface SettingsModalProps {
@@ -42,6 +53,10 @@ export function SettingsModal({
   const [newAreaLabel, setNewAreaLabel] = useState('');
   const [newAreaKind, setNewAreaKind] = useState<AreaKind>('life');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [externalBrowser, setExternalBrowser] = useExternalBrowserTarget();
+  const [colorMode, setColorMode] = useColorMode();
+  const [surfaceInboxInViews, setSurfaceInboxInViews] = useSurfaceInboxInViews();
+  const [surfaceReviewInViews, setSurfaceReviewInViews] = useSurfaceReviewInViews();
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -119,6 +134,85 @@ export function SettingsModal({
               Verify Gmail
             </button>
           </div>
+        </div>
+
+        <div className="field">
+          <label>Inbox &amp; Auto-Intake Surfacing</label>
+          <label className="settings-check-row">
+            <input
+              type="checkbox"
+              checked={surfaceInboxInViews}
+              onChange={(e) => {
+                setSurfaceInboxInViews(e.target.checked);
+                setStatusMsg(
+                  e.target.checked
+                    ? 'Inbox items will appear in normal task views with a Needs approval badge.'
+                    : 'Unapproved Inbox items are hidden from normal views (visible in Inbox tab).',
+                );
+              }}
+            />
+            <span>Show unapproved Inbox items in Today, Ready &amp; Lists (default on)</span>
+          </label>
+          <label className="settings-check-row">
+            <input
+              type="checkbox"
+              checked={surfaceReviewInViews}
+              onChange={(e) => {
+                setSurfaceReviewInViews(e.target.checked);
+                setStatusMsg(
+                  e.target.checked
+                    ? 'Tentatively completed items will appear inline with a Confirm? badge.'
+                    : 'Tentatively completed items appear in Waiting & Review only.',
+                );
+              }}
+            />
+            <span>Show tentatively completed items inline for 1-tap confirmation (default on)</span>
+          </label>
+          <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+            Displays fresh auto-captured Inbox items and email-verified tentative completions inline in Today, Ready, and Lists so you can approve, confirm done, or keep open in place.
+          </p>
+        </div>
+
+        <div className="field">
+          <label htmlFor="appearance-select">Appearance</label>
+          <select
+            id="appearance-select"
+            value={colorMode}
+            onChange={(e) => {
+              setColorMode(e.target.value as ColorMode);
+              setStatusMsg('Appearance preference saved.');
+            }}
+          >
+            {COLOR_MODE_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+            Follows system dark/light by default using Native OLED Dark (#000000) and Light (#f2f2f7) surfaces.
+          </p>
+        </div>
+
+        <div className="field">
+          <label htmlFor="ios-browser-select">iOS External Browser (Home Screen PWA)</label>
+          <select
+            id="ios-browser-select"
+            value={externalBrowser}
+            onChange={(e) => {
+              setExternalBrowser(e.target.value as ExternalBrowserTarget);
+              setStatusMsg('External browser preference saved.');
+            }}
+          >
+            {EXTERNAL_BROWSER_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+            Rewrites web and email links in the iOS Home Screen PWA to open in your chosen browser, and opens Discord links in the Discord app.
+          </p>
         </div>
 
         <div className="field">

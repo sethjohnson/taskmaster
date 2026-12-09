@@ -1,15 +1,22 @@
 import { isTaskAvailable, isTaskOverdue } from '../../../src/shared/dates.ts';
+import {
+  DEFAULT_AUTO_CHECK_TIMEOUT_HOURS,
+  getVisibleAutoCheckItems,
+} from '../../../src/shared/autoCheck.ts';
 import { reloadBanner } from '../reloadBanner.ts';
 import type {
   AreaKind,
   AreaRecord,
   ChecklistItem,
+  ChecklistItemInput,
   CompleteTaskInput,
   CreateTaskInput,
   HandoffInput,
+  ReplanTaskInput,
   SyncDelta,
   SyncResponse,
   TaskView,
+  UnpackStepInput,
   UpdateTaskInput,
 } from '../../../src/shared/types.ts';
 import {
@@ -24,6 +31,38 @@ import {
   idbUpsertTask,
   type OutboxMutation,
 } from './idb.ts';
+
+function materializeOptimisticChecklist(
+  taskId: string,
+  items: Array<string | ChecklistItemInput>,
+  nowIso: string,
+): ChecklistItem[] {
+  const keyToId = new Map<string, string>();
+  const prelim = items.map((raw, idx) => {
+    const input: ChecklistItemInput = typeof raw === 'string' ? { label: raw } : raw;
+    const id = input.id?.trim() || makeClientId('chk');
+    if (input.key?.trim()) keyToId.set(input.key.trim(), id);
+    return { input, id, idx };
+  });
+  return prelim.map(({ input, id, idx }) => ({
+    id,
+    task_id: taskId,
+    label: input.label.trim(),
+    checked: Boolean(input.checked || (input.kind === 'decision' && input.selected_option)),
+    position: input.position ?? idx,
+    kind: input.kind === 'decision' ? 'decision' : 'step',
+    options: input.kind === 'decision' ? input.options ?? null : undefined,
+    selected_option: input.kind === 'decision' ? input.selected_option ?? null : undefined,
+    when_decision_id: input.when_decision_key
+      ? keyToId.get(input.when_decision_key.trim()) ?? null
+      : input.when_decision_id ?? null,
+    when_option: input.when_option ?? null,
+    links: input.links && input.links.length > 0 ? input.links : undefined,
+    auto_check: input.auto_check ?? undefined,
+    created_at: nowIso,
+    updated_at: nowIso,
+  }));
+}
 
 export type SyncStatus = 'idle' | 'syncing' | 'offline' | 'auth_required' | 'error';
 
@@ -391,15 +430,7 @@ export class SyncEngine {
       created_at: nowIso,
       updated_at: nowIso,
       closed_at: null,
-      checklist: (input.checklist ?? []).map((label, idx) => ({
-        id: makeClientId('chk'),
-        task_id: localId,
-        label,
-        checked: false,
-        position: idx,
-        created_at: nowIso,
-        updated_at: nowIso,
-      })),
+      checklist: materializeOptimisticChecklist(localId, input.checklist ?? [], nowIso),
       blocked_by: input.blocked_by ?? [],
       blocking: [],
       lease: null,
@@ -481,9 +512,14 @@ export class SyncEngine {
     const clientMutationId = makeClientId('mut');
     const existing = this.tasksMap.get(taskId);
     if (existing) {
+      const { checklist: patchChecklist, ...restPatch } = patch;
       const updated: TaskView = {
         ...existing,
-        ...patch,
+        ...restPatch,
+        checklist:
+          patchChecklist !== undefined
+            ? materializeOptimisticChecklist(taskId, patchChecklist, nowIso)
+            : existing.checklist,
         updated_at: nowIso,
         rev: existing.rev + 1,
         is_available: isTaskAvailable(patch.defer_at !== undefined ? patch.defer_at : existing.defer_at, nowIso),
@@ -607,6 +643,39 @@ export class SyncEngine {
     });
   }
 
+  async selectDecisionOption(
+    taskId: string,
+    item: ChecklistItem,
+    optionKey: string | null,
+  ): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const clientMutationId = makeClientId('mut');
+    const existing = this.tasksMap.get(taskId);
+    const nextSelected = optionKey && optionKey.trim() ? optionKey.trim() : null;
+    const nextChecked = nextSelected !== null;
+    if (existing) {
+      const updated: TaskView = {
+        ...existing,
+        checklist: existing.checklist.map((c) =>
+          c.id === item.id
+            ? { ...c, selected_option: nextSelected, checked: nextChecked, updated_at: nowIso }
+            : c,
+        ),
+        updated_at: nowIso,
+      };
+      this.tasksMap.set(taskId, updated);
+      await idbUpsertTask(updated);
+    }
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'PATCH',
+      route: `/api/checklists/${encodeURIComponent(item.id)}`,
+      body: { selected_option: nextSelected, client_mutation_id: clientMutationId },
+      created_at: nowIso,
+    });
+  }
+
   async addChecklistItem(taskId: string, label: string): Promise<void> {
     const nowIso = new Date().toISOString();
     const clientMutationId = makeClientId('mut');
@@ -669,13 +738,117 @@ export class SyncEngine {
     return res;
   }
 
-  async verifyGmail(): Promise<{ checked_rules: number; matched: number }> {
-    const res = await this.apiFetch<{ checked_rules: number; matched: number }>(
-      'POST',
-      '/api/verify/gmail',
-      {},
-    );
-    await this.syncNow();
+  async softFinishTask(
+    taskId: string,
+    options?: { item_id?: string; timeout_hours?: number },
+  ): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const clientMutationId = makeClientId('mut');
+    const existing = this.tasksMap.get(taskId);
+    if (existing) {
+      const visibleAuto = getVisibleAutoCheckItems(existing.checklist).filter((i) => !i.checked);
+      const target = options?.item_id
+        ? visibleAuto.find((i) => i.id === options.item_id)
+        : visibleAuto[0];
+      const hrs =
+        options?.timeout_hours ??
+        target?.auto_check?.timeout_hours ??
+        DEFAULT_AUTO_CHECK_TIMEOUT_HOURS;
+      const expiresAt = new Date(Date.now() + hrs * 3_600_000).toISOString();
+      const updated: TaskView = {
+        ...existing,
+        status: 'deferred',
+        defer_at: expiresAt,
+        is_available: false,
+        updated_at: nowIso,
+        checklist: existing.checklist.map((c) =>
+          target && c.id === target.id && c.auto_check
+            ? {
+                ...c,
+                auto_check: {
+                  ...c.auto_check,
+                  timeout_hours: hrs,
+                  armed_at: nowIso,
+                  expires_at: expiresAt,
+                  timed_out_at: null,
+                  matched_at: null,
+                  matched_proof: null,
+                },
+                updated_at: nowIso,
+              }
+            : c,
+        ),
+      };
+      this.tasksMap.set(taskId, updated);
+      await idbUpsertTask(updated);
+    }
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'POST',
+      route: `/api/tasks/${encodeURIComponent(taskId)}/soft-finish`,
+      body: {
+        item_id: options?.item_id,
+        timeout_hours: options?.timeout_hours,
+        client_mutation_id: clientMutationId,
+      },
+      created_at: nowIso,
+    });
+  }
+
+  async wakeSoftFinishedTask(taskId: string): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const clientMutationId = makeClientId('mut');
+    const existing = this.tasksMap.get(taskId);
+    if (existing) {
+      const updated: TaskView = {
+        ...existing,
+        status: 'ready',
+        defer_at: null,
+        is_available: true,
+        updated_at: nowIso,
+        checklist: existing.checklist.map((c) =>
+          c.auto_check && (c.auto_check.armed_at || c.auto_check.expires_at)
+            ? {
+                ...c,
+                auto_check: { ...c.auto_check, armed_at: null, expires_at: null },
+                updated_at: nowIso,
+              }
+            : c,
+        ),
+      };
+      this.tasksMap.set(taskId, updated);
+      await idbUpsertTask(updated);
+    }
+
+    await this.queueMutation({
+      client_mutation_id: clientMutationId,
+      method: 'POST',
+      route: `/api/tasks/${encodeURIComponent(taskId)}/wake`,
+      body: { client_mutation_id: clientMutationId },
+      created_at: nowIso,
+    });
+  }
+
+  async verifyGmail(taskRef?: string): Promise<{
+    checked_rules: number;
+    checked_steps?: number;
+    matched: number;
+    task?: TaskView;
+  }> {
+    const res = await this.apiFetch<{
+      checked_rules: number;
+      checked_steps?: number;
+      matched: number;
+      task?: TaskView;
+    }>('POST', '/api/verify/gmail', taskRef ? { task_ref: taskRef } : {});
+    if (res.task) {
+      this.tasksMap.set(res.task.id, res.task);
+      await idbUpsertTask(res.task);
+      this.emit();
+    } else {
+      await this.syncNow();
+    }
     return res;
   }
 
@@ -734,6 +907,62 @@ export class SyncEngine {
     await idbUpsertTask(res.task);
     this.emit();
     return res.task;
+  }
+
+  async unpackChecklistItem(
+    itemId: string,
+    input: UnpackStepInput,
+  ): Promise<{ parent: TaskView; child: TaskView }> {
+    const res = await this.apiFetch<{ parent: TaskView; child: TaskView }>(
+      'POST',
+      `/api/checklists/${encodeURIComponent(itemId)}/unpack`,
+      {
+        ...input,
+        client_mutation_id: input.client_mutation_id ?? makeClientId('mut'),
+      },
+    );
+    this.tasksMap.set(res.parent.id, res.parent);
+    this.tasksMap.set(res.child.id, res.child);
+    await idbUpsertTask(res.parent);
+    await idbUpsertTask(res.child);
+    this.emit();
+    return res;
+  }
+
+  async replanTask(taskId: string, input: ReplanTaskInput): Promise<TaskView> {
+    const res = await this.apiFetch<{ task: TaskView }>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/replan`,
+      input,
+    );
+    this.tasksMap.set(res.task.id, res.task);
+    await idbUpsertTask(res.task);
+    this.emit();
+    return res.task;
+  }
+
+  async foldBackTask(
+    childId: string,
+    preserveNotes = true,
+  ): Promise<{ parent: TaskView; deleted_child_id: string }> {
+    const res = await this.apiFetch<{ parent: TaskView; deleted_child_id: string }>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(childId)}/fold-back`,
+      {
+        preserve_notes: preserveNotes,
+        client_mutation_id: makeClientId('mut'),
+      },
+    );
+    this.tasksMap.delete(res.deleted_child_id);
+    this.tasksMap.set(res.parent.id, res.parent);
+    await idbDeleteTask(res.deleted_child_id);
+    await idbUpsertTask(res.parent);
+    this.emit();
+    return res;
+  }
+
+  async foldFromToday(taskId: string): Promise<void> {
+    await this.updateTask(taskId, { planned_for: null, day_slot: null });
   }
 }
 

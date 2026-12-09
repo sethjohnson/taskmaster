@@ -1,4 +1,5 @@
 import { generateId, NotFoundError, ValidationError, type TaskStore } from '../db/store.ts';
+import { getOwnerActor } from '../server/config.ts';
 import { toLocalDateKey } from '../shared/dates.ts';
 import type { OwnerType, TaskTemplate, TaskView, TemplateItemSpec } from '../shared/types.ts';
 
@@ -108,7 +109,7 @@ export function instantiateTemplate(
       planned_for: plannedFor,
       deadline_at: deadlineAt,
       checklist: item.checklist ?? [],
-      actor: options?.actor ?? 'human',
+      actor: options?.actor ?? getOwnerActor(),
     });
     created.push(task);
   }

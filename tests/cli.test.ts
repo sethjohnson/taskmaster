@@ -15,7 +15,7 @@ test('tm CLI creates, claims, hands off, and completes tasks', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-cli-test-'));
   const db = openDatabase(path.join(dir, 'test.db'));
   const store = new TaskStore(db, { logsDir: path.join(dir, 'logs') });
-  const { token } = store.createAuthToken('cli-test', 'human', ['read', 'write', 'admin']);
+  const { token } = store.createAuthToken('cli-test', 'owner', ['read', 'write', 'admin']);
   const { server, sse } = createApp({ store });
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

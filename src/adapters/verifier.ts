@@ -1,9 +1,17 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { getGmailApiPath } from '../server/config.ts';
 import { generateId, NotFoundError, StoreError, ValidationError, type TaskStore } from '../db/store.ts';
 import type { AlertRouter } from '../server/alerts.ts';
-import { TERMINAL_STATUSES, type TaskView, type VerificationRule } from '../shared/types.ts';
+import { getVisibleAutoCheckItems, isTaskSoftFinished } from '../shared/autoCheck.ts';
+import { getVisibleChecklist } from '../shared/decisions.ts';
+import {
+  TERMINAL_STATUSES,
+  type ChecklistAutoCheck,
+  type TaskView,
+  type VerificationRule,
+} from '../shared/types.ts';
 
 interface RawRuleRow {
   id: string;
@@ -206,9 +214,13 @@ export interface GmailMessageSummary {
 export type GmailSearchFn = (query: string, maxResults: number) => Promise<GmailMessageSummary[]>;
 
 export async function defaultGmailSearch(query: string, maxResults: number): Promise<GmailMessageSummary[]> {
-  const apiPath = '/path/to/gmail-api.js';
-  if (!fs.existsSync(apiPath)) {
-    throw new Error(`Gmail API module not found at ${apiPath}`);
+  const apiPath = getGmailApiPath();
+  if (!apiPath || !fs.existsSync(apiPath)) {
+    throw new Error(
+      apiPath
+        ? `Gmail API module not found at ${apiPath}`
+        : 'TASKMASTER_GMAIL_API_PATH is not configured',
+    );
   }
   const mod = (await import(pathToFileURL(apiPath).href)) as {
     searchMessages: (opts: { query: string; max_results: number }) => Promise<{
@@ -220,21 +232,30 @@ export async function defaultGmailSearch(query: string, maxResults: number): Pro
 }
 
 /**
- * Evaluate enabled Gmail verification rules strictly via deterministic regex/substring matching.
+ * Evaluate enabled Gmail verification rules AND active-branch checklist auto_check items
+ * strictly via deterministic regex/substring matching.
  * Never routes untrusted email text into an LLM prompt.
  */
 export async function runGmailVerification(
   store: TaskStore,
-  options?: { search?: GmailSearchFn; alerts?: AlertRouter },
-): Promise<{ checked_rules: number; matched: number }> {
-  const rows = store.db
-    .prepare("SELECT * FROM verification_rules WHERE kind = 'gmail' AND enabled = 1")
-    .all() as unknown as RawRuleRow[];
+  options?: { search?: GmailSearchFn; alerts?: AlertRouter; taskRef?: string; nowIso?: string },
+): Promise<{ checked_rules: number; checked_steps: number; matched: number }> {
+  const nowIso = options?.nowIso ?? new Date().toISOString();
+  const targetTaskId = options?.taskRef ? store.resolveTaskId(options.taskRef) : null;
+  const rows = (
+    targetTaskId
+      ? store.db
+          .prepare("SELECT * FROM verification_rules WHERE kind = 'gmail' AND enabled = 1 AND task_id = ?")
+          .all(targetTaskId)
+      : store.db
+          .prepare("SELECT * FROM verification_rules WHERE kind = 'gmail' AND enabled = 1")
+          .all()
+  ) as unknown as RawRuleRow[];
   const search = options?.search ?? defaultGmailSearch;
 
   let matchedCount = 0;
   for (const row of rows) {
-    const task = store.getTask(row.task_id);
+    const task = store.getTask(row.task_id, nowIso);
     if (TERMINAL_STATUSES.has(task.status)) continue;
 
     const rule = mapRuleRow(row);
@@ -272,13 +293,25 @@ export async function runGmailVerification(
           `gmail:${rule.id}`,
           JSON.stringify({ id: msg.id, subject, from: msg.from ?? null }),
           'matched',
-          new Date().toISOString(),
+          nowIso,
         );
+
+      const gmailProofUrl = `https://mail.google.com/mail/#search/${encodeURIComponent(`subject:"${subject.slice(0, 60)}"`)}`;
+      if (!task.links.some((l) => l.url === gmailProofUrl)) {
+        store.updateTask(
+          task.id,
+          {
+            links: [{ label: 'Proof Email', url: gmailProofUrl, kind: 'gmail' }, ...task.links],
+            actor: 'verifier:gmail',
+          },
+          nowIso,
+        );
+      }
 
       await applyVerificationAction(
         store,
         rule,
-        { gmail_msg_id: msg.id, subject, from: msg.from ?? null },
+        { gmail_msg_id: msg.id, subject, from: msg.from ?? null, gmail_url: gmailProofUrl },
         options?.alerts,
       );
       matchedCount++;
@@ -286,5 +319,141 @@ export async function runGmailVerification(
     }
   }
 
-  return { checked_rules: rows.length, matched: matchedCount };
+  // Evaluate active-branch checklist auto_check items (Gmail triggers)
+  const candidateTasks = targetTaskId
+    ? [store.getTask(targetTaskId, nowIso)]
+    : store.listTasks({ view: 'all', now: nowIso });
+
+  let checkedSteps = 0;
+  for (const task of candidateTasks) {
+    if (TERMINAL_STATUSES.has(task.status)) continue;
+    const autoSteps = getVisibleAutoCheckItems(task.checklist).filter(
+      (item) => !item.checked && item.auto_check?.kind === 'gmail',
+    );
+    if (autoSteps.length === 0) continue;
+
+    const wasSoftFinished = isTaskSoftFinished(task);
+    for (const item of autoSteps) {
+      const ac = item.auto_check!;
+      checkedSteps++;
+
+      const afterIso = ac.armed_at || item.created_at;
+      const afterMs = afterIso ? new Date(afterIso).getTime() : 0;
+      const afterEpochSec = afterMs > 0 ? Math.max(0, Math.floor(afterMs / 1000) - 60) : 0;
+      const effectiveQuery =
+        afterEpochSec > 0 && !/\bafter:/i.test(ac.query)
+          ? `${ac.query} after:${afterEpochSec}`
+          : ac.query;
+
+      const messages = await search(effectiveQuery, 5);
+      const subjectRegex = ac.subject_regex ? new RegExp(ac.subject_regex, 'i') : null;
+      const bodyRegex = ac.body_regex ? new RegExp(ac.body_regex, 'i') : null;
+
+      for (const msg of messages) {
+        if (msg.date && afterMs > 0) {
+          const msgMs = new Date(msg.date).getTime();
+          if (Number.isFinite(msgMs) && msgMs < afterMs - 60_000) continue;
+        }
+        const subject = msg.subject ?? '';
+        const snippet = msg.snippet ?? '';
+        if (subjectRegex && !subjectRegex.test(subject)) continue;
+        if (bodyRegex && !bodyRegex.test(`${subject}\n${snippet}`)) continue;
+
+        const eventId = `autochk:${item.id}:${msg.id}`;
+        const seen = store.db
+          .prepare('SELECT event_id FROM inbound_events WHERE event_id = ?')
+          .get(eventId) as { event_id: string } | undefined;
+        if (seen) continue;
+
+        store.db
+          .prepare(
+            'INSERT INTO inbound_events (event_id, source, payload_json, status, received_at) VALUES (?, ?, ?, ?, ?)',
+          )
+          .run(
+            eventId,
+            `autochk:${item.id}`,
+            JSON.stringify({ id: msg.id, subject, from: msg.from ?? null }),
+            'matched',
+            nowIso,
+          );
+
+        const gmailProofUrl = `https://mail.google.com/mail/#search/${encodeURIComponent(`subject:"${subject.slice(0, 60)}"`)}`;
+        const proof = {
+          gmail_msg_id: msg.id,
+          subject,
+          from: msg.from ?? null,
+          gmail_url: gmailProofUrl,
+        };
+        const updatedAuto: ChecklistAutoCheck = {
+          ...ac,
+          armed_at: null,
+          expires_at: null,
+          timed_out_at: null,
+          matched_at: nowIso,
+          matched_proof: proof,
+        };
+
+        store.updateChecklistItem(
+          item.id,
+          {
+            checked: true,
+            auto_check: updatedAuto,
+            actor: 'verifier:gmail',
+          },
+          nowIso,
+        );
+
+        const refreshed = store.getTask(task.id, nowIso);
+        if (!refreshed.links.some((l) => l.url === gmailProofUrl)) {
+          store.updateTask(
+            task.id,
+            {
+              links: [{ label: 'Proof Email', url: gmailProofUrl, kind: 'gmail' }, ...refreshed.links],
+              actor: 'verifier:gmail',
+            },
+            nowIso,
+          );
+        }
+
+        const latestTask = store.getTask(task.id, nowIso);
+        const allVisibleDone = getVisibleChecklist(latestTask.checklist).every((c) => c.checked);
+        const shouldDirectClose =
+          (wasSoftFinished && ac.on_match !== 'review') || (ac.on_match === 'close' && allVisibleDone);
+
+        if (shouldDirectClose) {
+          const { task: closedTask } = store.completeTask(
+            task.id,
+            {
+              status: 'done',
+              actor: 'verifier:gmail',
+              proof: { auto_check_matched: true, item_id: item.id, ...proof },
+              note: `Auto-confirmed via Gmail: ${subject}`,
+            },
+            nowIso,
+          );
+          if (options?.alerts) {
+            await options.alerts.onAutoCheckConfirmed(closedTask, subject);
+          }
+        } else if (allVisibleDone) {
+          const reviewed = store.submitForReview(
+            task.id,
+            {
+              actor: 'verifier:gmail',
+              proof: { auto_check_matched: true, item_id: item.id, ...proof },
+              note: `Matched confirmation email: ${subject}`,
+            },
+            nowIso,
+          );
+          if (options?.alerts) {
+            await options.alerts.onSubmittedForReview(reviewed, `Matched confirmation email: ${subject}`);
+          }
+        }
+
+        matchedCount++;
+        break;
+      }
+    }
+  }
+
+  return { checked_rules: rows.length, checked_steps: checkedSteps, matched: matchedCount };
 }

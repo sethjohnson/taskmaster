@@ -73,7 +73,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         title: { type: 'string' },
-        text: { type: 'string', description: 'Quick NLP text like "Fix script #servers @today"' },
+        text: { type: 'string', description: 'Quick NLP text like "Fix backup script #servers @today"' },
         area: { type: 'string' },
         owner_type: { type: 'string', enum: ['human', 'agent', 'shared'] },
         status: { type: 'string', enum: ['triage', 'ready', 'deferred'] },
@@ -81,12 +81,70 @@ const TOOLS = [
         planned_for: { type: 'string' },
         deadline_at: { type: 'string' },
         done_when: { type: 'string' },
-        checklist: { type: 'array', items: { type: 'string' } },
+        checklist: {
+          type: 'array',
+          description:
+            'Flat step strings OR structured checklist items (including kind:"decision" with options[], conditional steps using when_decision_key + when_option, per-step links: [{ label, url, kind? }], and auto_check: { kind:"gmail", query, subject_regex?, body_regex?, timeout_hours?, followup_label?, followup_links? }).',
+          items: {},
+        },
         url: { type: 'string' },
         session_id: { type: 'string', description: 'Optional Antigravity/OpenACP session ID to auto-link its Discord thread (defaults to current session).' },
         discord_thread_id: { type: 'string', description: 'Optional Discord thread ID to attach.' },
         no_discord: { type: 'boolean', description: 'Set true to skip auto-linking the active Discord thread.' },
       },
+    },
+  },
+  {
+    name: 'tm_update_task',
+    description:
+      'Atomically update a Taskmaster task including title, notes, done_when, status, dates, links, and/or full checklist tree (supports decision items with options[] and conditional branch steps via when_decision_key + when_option).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Task number (e.g. "188") or ID (e.g. "tm_...")' },
+        title: { type: 'string' },
+        notes: { type: 'string' },
+        area: { type: 'string' },
+        status: {
+          type: 'string',
+          enum: [
+            'triage',
+            'ready',
+            'deferred',
+            'claimed',
+            'waiting_on_human',
+            'waiting_on_agent',
+            'in_review',
+            'done',
+            'wont_do',
+          ],
+        },
+        owner_type: { type: 'string', enum: ['human', 'agent', 'shared'] },
+        defer_at: { type: ['string', 'null'] },
+        planned_for: { type: ['string', 'null'] },
+        deadline_at: { type: ['string', 'null'] },
+        done_when: { type: ['string', 'null'] },
+        links: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string' },
+              url: { type: 'string' },
+              kind: { type: 'string' },
+            },
+            required: ['label', 'url'],
+          },
+        },
+        checklist: {
+          type: 'array',
+          description:
+            'Replaces the task checklist atomically. Accepts strings or objects ({ id?, key?, kind?, label, checked?, options?, selected_option?, when_decision_id?, when_decision_key?, when_option?, links?: [{ label, url, kind? }], auto_check?: { kind:"gmail", query, subject_regex?, body_regex?, timeout_hours?, followup_label?, followup_links? } }).',
+          items: {},
+        },
+        reason: { type: 'string' },
+      },
+      required: ['ref'],
     },
   },
   {
@@ -158,9 +216,38 @@ const TOOLS = [
       properties: {
         ref: { type: 'string' },
         status: { type: 'string', enum: ['done', 'wont_do'] },
+        cascade_children: { type: 'string', enum: ['close', 'detach'] },
         actor: { type: 'string' },
         proof: { type: 'object' },
         note: { type: 'string' },
+      },
+      required: ['ref'],
+    },
+  },
+  {
+    name: 'tm_unpack_step',
+    description:
+      'Promote a checklist step into a linked child task (folded under parent by default), optionally drafting concrete sub-steps via Ollama.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        item_id: { type: 'string', description: 'Checklist item ID (chk_...)' },
+        mode: { type: 'string', enum: ['empty', 'ollama'] },
+        detail_level: { type: 'string', enum: ['light', 'standard', 'detailed'] },
+        plan_today: { type: 'boolean' },
+      },
+      required: ['item_id'],
+    },
+  },
+  {
+    name: 'tm_fold_subtask',
+    description:
+      'Collapse an unpacked child task back into its parent checklist step, optionally appending its notes and remaining steps to parent notes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Child task ID or number' },
+        preserve_notes: { type: 'boolean' },
       },
       required: ['ref'],
     },
@@ -220,6 +307,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           no_discord: args.no_discord,
         });
       }
+    } else if (name === 'tm_update_task') {
+      const ref = encodeURIComponent(String(args.ref));
+      const payload: Record<string, unknown> = {};
+      for (const field of [
+        'title',
+        'notes',
+        'area',
+        'status',
+        'owner_type',
+        'defer_at',
+        'planned_for',
+        'deadline_at',
+        'done_when',
+        'links',
+        'checklist',
+        'reason',
+      ]) {
+        if (args[field] !== undefined) payload[field] = args[field];
+      }
+      result = await tmApi('PATCH', `/api/tasks/${ref}`, payload);
     } else if (name === 'tm_claim') {
       const ref = encodeURIComponent(String(args.ref));
       result = await tmApi('POST', `/api/tasks/${ref}/claim`, {
@@ -253,9 +360,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const ref = encodeURIComponent(String(args.ref));
       result = await tmApi('POST', `/api/tasks/${ref}/complete`, {
         status: args.status ?? 'done',
+        cascade_children: args.cascade_children,
         actor: args.actor ?? 'agent:mcp',
         proof: args.proof,
         note: args.note,
+      });
+    } else if (name === 'tm_unpack_step') {
+      const itemId = encodeURIComponent(String(args.item_id));
+      result = await tmApi('POST', `/api/checklists/${itemId}/unpack`, {
+        mode: args.mode ?? 'empty',
+        detail_level: args.detail_level ?? 'standard',
+        plan_today: Boolean(args.plan_today),
+        actor: 'agent:mcp',
+      });
+    } else if (name === 'tm_fold_subtask') {
+      const ref = encodeURIComponent(String(args.ref));
+      result = await tmApi('POST', `/api/tasks/${ref}/fold-back`, {
+        preserve_notes: args.preserve_notes !== false,
+        actor: 'agent:mcp',
       });
     } else {
       throw new Error(`Unknown tool: ${name}`);

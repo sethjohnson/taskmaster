@@ -2,8 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { getOwnerActor } from '../server/config.ts';
 import {
   computeNextOccurrenceDates,
+  isChildTaskFolded,
   isTaskAvailable,
   isTaskForToday,
   isTaskOverdue,
@@ -14,11 +16,18 @@ import {
   type AgentLease,
   type AreaKind,
   type AreaRecord,
+  type CalendarEventDiscrepancy,
+  type CalendarEventRecord,
+  type ChecklistAutoCheck,
   type ChecklistItem,
+  type ChecklistItemInput,
+  type ChecklistItemKind,
   type ClaimTaskInput,
   type CompleteTaskInput,
   type CreateTaskInput,
+  type DecisionOption,
   type ExtPushQueueItem,
+  type FoldBackInput,
   type HandoffInput,
   type ListFilter,
   type SyncDelta,
@@ -28,8 +37,20 @@ import {
   type TaskRecord,
   type TaskStatus,
   type TaskView,
+  type UnpackPlanDraft,
+  type UnpackStepInput,
   type UpdateTaskInput,
+  type UpsertCalendarEventInput,
 } from '../shared/types.ts';
+import { normalizeDecisionOptions } from '../shared/decisions.ts';
+import {
+  DEFAULT_AUTO_CHECK_TIMEOUT_HOURS,
+  getVisibleAutoCheckItems,
+  isTaskSoftFinished,
+  normalizeAutoCheck,
+  resetAutoCheckForRecurrence,
+} from '../shared/autoCheck.ts';
+import { enrichStepLinks } from '../shared/stepLinks.ts';
 
 export class StoreError extends Error {
   statusCode: number;
@@ -109,8 +130,50 @@ interface RawChecklistRow {
   label: string;
   checked: number;
   position: number;
+  kind: string | null;
+  options_json: string | null;
+  selected_option: string | null;
+  when_decision_id: string | null;
+  when_option: string | null;
+  links_json: string | null;
+  auto_check_json: string | null;
+  child_task_id: string | null;
   created_at: string;
   updated_at: string;
+}
+
+const VALID_LINK_KINDS = new Set<NonNullable<TaskLink['kind']>>([
+  'url',
+  'file',
+  'discord',
+  'gmail',
+  'github',
+  'commit',
+  'mailto',
+]);
+
+function normalizeChecklistLinks(raw: unknown): TaskLink[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TaskLink[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const url = typeof rec.url === 'string' ? rec.url.trim() : '';
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    const label = typeof rec.label === 'string' && rec.label.trim() ? rec.label.trim() : url;
+    const rawKind = typeof rec.kind === 'string' ? rec.kind.trim().toLowerCase() : '';
+    const kind = VALID_LINK_KINDS.has(rawKind as NonNullable<TaskLink['kind']>)
+      ? (rawKind as NonNullable<TaskLink['kind']>)
+      : /^mailto:/i.test(url)
+        ? 'mailto'
+        : url.includes('mail.google.com')
+          ? 'gmail'
+          : undefined;
+    out.push(kind ? { label, url, kind } : { label, url });
+  }
+  return out;
 }
 
 interface RawLeaseRow {
@@ -171,7 +234,16 @@ function mapTaskRow(row: RawTaskRow): TaskRecord {
 }
 
 function mapChecklistRow(row: RawChecklistRow): ChecklistItem {
-  return {
+  const kind: ChecklistItemKind = row.kind === 'decision' ? 'decision' : 'step';
+  let options: DecisionOption[] | null = null;
+  if (row.options_json) {
+    try {
+      options = normalizeDecisionOptions(JSON.parse(row.options_json));
+    } catch {
+      options = null;
+    }
+  }
+  const item: ChecklistItem = {
     id: row.id,
     task_id: row.task_id,
     label: row.label,
@@ -180,6 +252,41 @@ function mapChecklistRow(row: RawChecklistRow): ChecklistItem {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
+  if (kind === 'decision') {
+    item.kind = 'decision';
+    item.options = options;
+    item.selected_option = row.selected_option ?? null;
+  } else {
+    item.kind = 'step';
+  }
+  if (row.when_decision_id) {
+    item.when_decision_id = row.when_decision_id;
+    item.when_option = row.when_option ?? null;
+  }
+  if (row.links_json) {
+    try {
+      const parsedLinks = normalizeChecklistLinks(JSON.parse(row.links_json));
+      if (parsedLinks.length > 0) {
+        item.links = parsedLinks;
+      }
+    } catch {
+      // ignore malformed links_json
+    }
+  }
+  if (row.auto_check_json) {
+    try {
+      const parsedAuto = normalizeAutoCheck(JSON.parse(row.auto_check_json));
+      if (parsedAuto) {
+        item.auto_check = parsedAuto;
+      }
+    } catch {
+      // ignore malformed auto_check_json
+    }
+  }
+  if (row.child_task_id) {
+    item.child_task_id = row.child_task_id;
+  }
+  return item;
 }
 
 function mapLeaseRow(row: RawLeaseRow): AgentLease {
@@ -320,6 +427,28 @@ export class TaskStore {
       .prepare('SELECT * FROM agent_leases WHERE task_id = ?')
       .get(base.id) as RawLeaseRow | undefined;
 
+    let reviewNote: string | null = null;
+    let reviewPreviousStatus: TaskStatus | null = null;
+    if (base.status === 'in_review') {
+      const evRow = this.db
+        .prepare(
+          "SELECT payload_json FROM task_events WHERE task_id = ? AND event_type = 'submitted_for_review' ORDER BY id DESC LIMIT 1",
+        )
+        .get(base.id) as { payload_json: string } | undefined;
+      if (evRow) {
+        try {
+          const parsed = JSON.parse(evRow.payload_json) as {
+            note?: string | null;
+            proof?: { previous_status?: TaskStatus };
+          };
+          reviewNote = typeof parsed.note === 'string' ? parsed.note : null;
+          reviewPreviousStatus = parsed.proof?.previous_status ?? null;
+        } catch {
+          // ignore malformed event payload
+        }
+      }
+    }
+
     return {
       ...base,
       checklist: checklistRows.map(mapChecklistRow),
@@ -328,6 +457,8 @@ export class TaskStore {
       lease: leaseRow ? mapLeaseRow(leaseRow) : null,
       is_overdue: isTaskOverdue(base, nowIso),
       is_available: isTaskAvailable(base.defer_at, nowIso),
+      review_note: reviewNote,
+      review_previous_status: reviewPreviousStatus,
     };
   }
 
@@ -513,7 +644,7 @@ export class TaskStore {
 
       const id = input.id?.trim() || generateId('tm');
       const num = this.allocateTaskNum();
-      const actor = input.actor ?? 'human';
+      const actor = input.actor ?? getOwnerActor();
 
       // Auto-select deferred if defer_at is in the future and no explicit status given
       let initialStatus: TaskStatus = input.status ?? 'triage';
@@ -569,14 +700,7 @@ export class TaskStore {
         );
 
       if (input.checklist && input.checklist.length > 0) {
-        input.checklist.forEach((label, idx) => {
-          const itemId = generateId('chk');
-          this.db
-            .prepare(
-              'INSERT INTO checklist_items (id, task_id, label, checked, position, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)',
-            )
-            .run(itemId, id, label.trim(), idx, nowIso, nowIso);
-        });
+        this.replaceChecklistInternal(id, input.checklist, nowIso);
       }
 
       if (input.blocked_by && input.blocked_by.length > 0) {
@@ -668,7 +792,11 @@ export class TaskStore {
           id,
         );
 
-      const actor = patch.actor ?? 'human';
+      if (patch.checklist !== undefined) {
+        this.replaceChecklistInternal(id, patch.checklist, nowIso);
+      }
+
+      const actor = patch.actor ?? getOwnerActor();
       if (current.status !== nextStatus) {
         if (TERMINAL_STATUSES.has(current.status) && !TERMINAL_STATUSES.has(nextStatus)) {
           this.enqueueExtPushInternal(id, current.source_kind, actor, 'reopen', { status: nextStatus }, nowIso);
@@ -686,16 +814,42 @@ export class TaskStore {
         }
       }
 
+      const changedFields: string[] = [];
+      if (patch.title !== undefined && patch.title.trim() !== current.title) changedFields.push('title');
+      if (patch.notes !== undefined && patch.notes !== current.notes) changedFields.push('notes');
+      if (patch.done_when !== undefined && patch.done_when !== current.done_when) changedFields.push('done_when');
+      if (patch.links !== undefined) changedFields.push('links');
+      if (patch.checklist !== undefined) changedFields.push('checklist');
+      if (patch.status !== undefined && nextStatus !== current.status) changedFields.push('status');
+      if (patch.planned_for !== undefined && patch.planned_for !== current.planned_for) changedFields.push('planned_for');
+      if (patch.defer_at !== undefined && patch.defer_at !== current.defer_at) changedFields.push('defer_at');
+      if (patch.deadline_at !== undefined && patch.deadline_at !== current.deadline_at) changedFields.push('deadline_at');
+      if (patch.area !== undefined && nextArea !== normalizeAreaValue(current.area)) changedFields.push('area');
+
       this.recordEvent(
         id,
         actor,
         'task_updated',
-        { from_status: current.status, to_status: nextStatus, reason: patch.reason ?? null },
+        {
+          from_status: current.status,
+          to_status: nextStatus,
+          changed_fields: changedFields.length > 0 ? changedFields : undefined,
+          reason: patch.reason ?? null,
+        },
         nowIso,
       );
 
       const view = this.getTask(id, nowIso);
       this.recordDelta(pendingDeltas, 'task', id, 'upsert', view as unknown as Record<string, unknown>, nowIso);
+      if (current.status !== nextStatus || (patch.title !== undefined && patch.title.trim() !== current.title)) {
+        this.syncLinkedParentChecklistInternal(
+          id,
+          nextStatus,
+          patch.title !== undefined ? patch.title.trim() : undefined,
+          pendingDeltas,
+          nowIso,
+        );
+      }
       this.saveIdempotency(patch.client_mutation_id, view, nowIso);
       return view;
     });
@@ -704,8 +858,25 @@ export class TaskStore {
   deleteTask(ref: string, nowIso = new Date().toISOString()): { deleted: true; id: string } {
     return this.withTransaction((pendingDeltas) => {
       const id = this.resolveTaskId(ref);
+      const linkedRow = this.db
+        .prepare('SELECT id, task_id FROM checklist_items WHERE child_task_id = ?')
+        .get(id) as { id: string; task_id: string } | undefined;
       this.db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
       this.recordDelta(pendingDeltas, 'task', id, 'delete', { id }, nowIso);
+      if (linkedRow) {
+        this.db
+          .prepare('UPDATE tasks SET rev = rev + 1, updated_at = ? WHERE id = ?')
+          .run(nowIso, linkedRow.task_id);
+        const parentTask = this.getTask(linkedRow.task_id, nowIso);
+        this.recordDelta(
+          pendingDeltas,
+          'task',
+          linkedRow.task_id,
+          'upsert',
+          parentTask as unknown as Record<string, unknown>,
+          nowIso,
+        );
+      }
       return { deleted: true, id };
     });
   }
@@ -761,7 +932,8 @@ export class TaskStore {
         (t) =>
           t.status === 'waiting_on_human' ||
           t.status === 'waiting_on_agent' ||
-          t.status === 'in_review',
+          t.status === 'in_review' ||
+          isTaskSoftFinished(t),
       );
     }
     if (view === 'review') return hydrated.filter((t) => t.status === 'in_review');
@@ -784,7 +956,8 @@ export class TaskStore {
         (t) =>
           (t.status === 'ready' || t.status === 'deferred') &&
           t.is_available &&
-          !hasOpenBlocker(t),
+          !hasOpenBlocker(t) &&
+          !isChildTaskFolded(t, openTaskIds),
       );
     }
 
@@ -795,10 +968,244 @@ export class TaskStore {
     return hydrated;
   }
 
+  private replaceChecklistInternal(
+    taskId: string,
+    items: Array<string | ChecklistItemInput>,
+    nowIso: string,
+  ): void {
+    const existingRows = this.db
+      .prepare('SELECT * FROM checklist_items WHERE task_id = ?')
+      .all(taskId) as unknown as RawChecklistRow[];
+    const existingById = new Map(existingRows.map((r) => [r.id, r]));
+    const taskLinksRow = this.db
+      .prepare('SELECT links_json FROM tasks WHERE id = ?')
+      .get(taskId) as { links_json?: string } | undefined;
+    let taskLinks: TaskLink[] = [];
+    if (taskLinksRow?.links_json) {
+      try {
+        taskLinks = JSON.parse(taskLinksRow.links_json) as TaskLink[];
+      } catch {
+        taskLinks = [];
+      }
+    }
+
+    interface PreparedItem {
+      id: string;
+      key: string | null;
+      label: string;
+      checked: number;
+      position: number;
+      kind: ChecklistItemKind;
+      options: DecisionOption[] | null;
+      selected_option: string | null;
+      when_decision_id: string | null;
+      when_decision_key: string | null;
+      when_option: string | null;
+      links: TaskLink[];
+      auto_check: ChecklistAutoCheck | null;
+      child_task_id: string | null;
+      created_at: string;
+    }
+
+    const prepared: PreparedItem[] = [];
+    const usedIds = new Set<string>();
+    const keyToId = new Map<string, string>();
+
+    items.forEach((raw, idx) => {
+      const input: ChecklistItemInput =
+        typeof raw === 'string' ? { label: raw } : raw;
+      const label = (input.label ?? '').trim();
+      if (!label) return;
+
+      let itemId =
+        input.id && input.id.trim() && !usedIds.has(input.id.trim())
+          ? input.id.trim()
+          : generateId('chk');
+      while (usedIds.has(itemId)) {
+        itemId = generateId('chk');
+      }
+      usedIds.add(itemId);
+
+      const prior = existingById.get(itemId);
+      const key = input.key?.trim() || null;
+      if (key) keyToId.set(key, itemId);
+
+      const kind: ChecklistItemKind = input.kind === 'decision' ? 'decision' : 'step';
+      let options: DecisionOption[] | null = null;
+      let selectedOption: string | null = null;
+      let checked = input.checked !== undefined ? (input.checked ? 1 : 0) : prior ? prior.checked : 0;
+
+      if (kind === 'decision') {
+        options = normalizeDecisionOptions(input.options);
+        if (!options || options.length === 0) {
+          throw new ValidationError(`Decision checklist item "${label}" must define at least one option`);
+        }
+        const candidateSelected =
+          input.selected_option !== undefined
+            ? input.selected_option
+            : prior?.selected_option ?? null;
+        if (candidateSelected) {
+          if (!options.some((o) => o.key === candidateSelected)) {
+            throw new ValidationError(
+              `Unknown selected_option "${candidateSelected}" on decision "${label}"`,
+            );
+          }
+          selectedOption = candidateSelected;
+          checked = 1;
+        } else {
+          selectedOption = null;
+          checked = 0;
+        }
+      }
+
+      let links: TaskLink[] = [];
+      if (input.links !== undefined) {
+        links = normalizeChecklistLinks(input.links);
+      } else if (prior?.links_json) {
+        try {
+          links = normalizeChecklistLinks(JSON.parse(prior.links_json));
+        } catch {
+          links = [];
+        }
+      }
+      if (kind === 'step' && input.links === undefined && links.length === 0) {
+        links = normalizeChecklistLinks(enrichStepLinks(label, undefined, taskLinks));
+      }
+
+      let autoCheck: ChecklistAutoCheck | null = null;
+      if (input.auto_check !== undefined) {
+        autoCheck = input.auto_check ? normalizeAutoCheck(input.auto_check) : null;
+      } else if (prior?.auto_check_json) {
+        try {
+          autoCheck = normalizeAutoCheck(JSON.parse(prior.auto_check_json));
+        } catch {
+          autoCheck = null;
+        }
+      }
+
+      prepared.push({
+        id: itemId,
+        key,
+        label,
+        checked,
+        position: input.position ?? idx,
+        kind,
+        options,
+        selected_option: selectedOption,
+        when_decision_id: input.when_decision_id?.trim() || null,
+        when_decision_key: input.when_decision_key?.trim() || null,
+        when_option: input.when_option?.trim() || null,
+        links,
+        auto_check: autoCheck,
+        child_task_id:
+          input.child_task_id !== undefined
+            ? input.child_task_id?.trim() || null
+            : prior?.child_task_id ?? null,
+        created_at: prior?.created_at ?? nowIso,
+      });
+    });
+
+    const preparedById = new Map(prepared.map((p) => [p.id, p]));
+    for (const item of prepared) {
+      if (item.when_decision_key) {
+        const resolvedId = keyToId.get(item.when_decision_key);
+        if (!resolvedId) {
+          throw new ValidationError(
+            `Checklist item "${item.label}" references unknown when_decision_key "${item.when_decision_key}"`,
+          );
+        }
+        item.when_decision_id = resolvedId;
+      }
+      if (item.when_decision_id) {
+        const parent = preparedById.get(item.when_decision_id);
+        if (!parent || parent.kind !== 'decision') {
+          throw new ValidationError(
+            `Checklist item "${item.label}" references invalid parent decision "${item.when_decision_id}"`,
+          );
+        }
+        if (item.when_decision_id === item.id) {
+          throw new ValidationError(`Checklist item "${item.label}" cannot depend on itself`);
+        }
+        if (!item.when_option) {
+          throw new ValidationError(
+            `Conditional checklist item "${item.label}" must specify when_option`,
+          );
+        }
+        if (
+          item.when_option !== '*' &&
+          !parent.options?.some((o) => o.key === item.when_option)
+        ) {
+          throw new ValidationError(
+            `Checklist item "${item.label}" references unknown option "${item.when_option}" on decision "${parent.label}"`,
+          );
+        }
+      } else {
+        item.when_option = null;
+      }
+    }
+
+    // Topological sort so parent decision rows are inserted before dependent child rows
+    const ordered: PreparedItem[] = [];
+    const inserted = new Set<string>();
+    const remaining = new Map(prepared.map((p) => [p.id, p]));
+    while (remaining.size > 0) {
+      let progressed = false;
+      for (const [itemId, item] of remaining) {
+        if (!item.when_decision_id || inserted.has(item.when_decision_id)) {
+          ordered.push(item);
+          inserted.add(itemId);
+          remaining.delete(itemId);
+          progressed = true;
+        }
+      }
+      if (!progressed) {
+        throw new ValidationError('Circular dependency detected among conditional checklist items');
+      }
+    }
+
+    this.db.prepare('DELETE FROM checklist_items WHERE task_id = ?').run(taskId);
+    const insertStmt = this.db.prepare(
+      `INSERT INTO checklist_items (
+        id, task_id, label, checked, position,
+        kind, options_json, selected_option, when_decision_id, when_option, links_json, auto_check_json, child_task_id,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const item of ordered) {
+      insertStmt.run(
+        item.id,
+        taskId,
+        item.label,
+        item.checked,
+        item.position,
+        item.kind,
+        item.options ? JSON.stringify(item.options) : null,
+        item.selected_option,
+        item.when_decision_id,
+        item.when_option,
+        JSON.stringify(item.links),
+        item.auto_check ? JSON.stringify(item.auto_check) : null,
+        item.child_task_id,
+        item.created_at,
+        nowIso,
+      );
+    }
+  }
+
   addChecklistItem(
     taskRef: string,
     label: string,
-    options?: { position?: number; client_mutation_id?: string },
+    options?: {
+      position?: number;
+      kind?: ChecklistItemKind;
+      options?: DecisionOption[] | null;
+      selected_option?: string | null;
+      when_decision_id?: string | null;
+      when_option?: string | null;
+      links?: TaskLink[];
+      auto_check?: ChecklistAutoCheck | null;
+      client_mutation_id?: string;
+    },
     nowIso = new Date().toISOString(),
   ): ChecklistItem {
     if (!label.trim()) throw new ValidationError('Checklist label cannot be empty');
@@ -813,11 +1220,87 @@ export class TaskStore {
       const pos = options?.position ?? Number(maxRow.max_pos) + 1;
       const itemId = generateId('chk');
 
+      const kind: ChecklistItemKind = options?.kind === 'decision' ? 'decision' : 'step';
+      let normOptions: DecisionOption[] | null = null;
+      let selectedOption: string | null = null;
+      let checked = 0;
+
+      if (kind === 'decision') {
+        normOptions = normalizeDecisionOptions(options?.options);
+        if (!normOptions || normOptions.length === 0) {
+          throw new ValidationError('Decision checklist item must define at least one option');
+        }
+        if (options?.selected_option) {
+          if (!normOptions.some((o) => o.key === options.selected_option)) {
+            throw new ValidationError(`Unknown selected_option "${options.selected_option}"`);
+          }
+          selectedOption = options.selected_option;
+          checked = 1;
+        }
+      }
+
+      const whenDecisionId = options?.when_decision_id?.trim() || null;
+      let whenOption: string | null = null;
+      if (whenDecisionId) {
+        const parent = this.db
+          .prepare('SELECT * FROM checklist_items WHERE id = ? AND task_id = ?')
+          .get(whenDecisionId, taskId) as unknown as RawChecklistRow | undefined;
+        if (!parent || parent.kind !== 'decision') {
+          throw new ValidationError(`Parent decision ${whenDecisionId} not found on task`);
+        }
+        whenOption = options?.when_option?.trim() || null;
+        if (!whenOption) {
+          throw new ValidationError('Conditional checklist item must specify when_option');
+        }
+        const parentOpts = parent.options_json
+          ? normalizeDecisionOptions(JSON.parse(parent.options_json))
+          : null;
+        if (whenOption !== '*' && !parentOpts?.some((o) => o.key === whenOption)) {
+          throw new ValidationError(`Unknown when_option "${whenOption}" on parent decision`);
+        }
+      }
+
+      let links = normalizeChecklistLinks(options?.links);
+      if (kind === 'step' && options?.links === undefined && links.length === 0) {
+        const tlRow = this.db
+          .prepare('SELECT links_json FROM tasks WHERE id = ?')
+          .get(taskId) as { links_json?: string } | undefined;
+        let taskLinks: TaskLink[] = [];
+        if (tlRow?.links_json) {
+          try {
+            taskLinks = JSON.parse(tlRow.links_json) as TaskLink[];
+          } catch {
+            taskLinks = [];
+          }
+        }
+        links = normalizeChecklistLinks(enrichStepLinks(label.trim(), undefined, taskLinks));
+      }
+      const autoCheck = options?.auto_check ? normalizeAutoCheck(options.auto_check) : null;
+
       this.db
         .prepare(
-          'INSERT INTO checklist_items (id, task_id, label, checked, position, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)',
+          `INSERT INTO checklist_items (
+            id, task_id, label, checked, position,
+            kind, options_json, selected_option, when_decision_id, when_option, links_json, auto_check_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(itemId, taskId, label.trim(), pos, nowIso, nowIso);
+        .run(
+          itemId,
+          taskId,
+          label.trim(),
+          checked,
+          pos,
+          kind,
+          normOptions ? JSON.stringify(normOptions) : null,
+          selectedOption,
+          whenDecisionId,
+          whenOption,
+          JSON.stringify(links),
+          autoCheck ? JSON.stringify(autoCheck) : null,
+          nowIso,
+          nowIso,
+        );
       this.db.prepare('UPDATE tasks SET rev = rev + 1, updated_at = ? WHERE id = ?').run(nowIso, taskId);
 
       const item = mapChecklistRow(
@@ -833,7 +1316,20 @@ export class TaskStore {
 
   updateChecklistItem(
     itemId: string,
-    patch: { label?: string; checked?: boolean; position?: number; client_mutation_id?: string },
+    patch: {
+      label?: string;
+      checked?: boolean;
+      position?: number;
+      kind?: ChecklistItemKind;
+      options?: DecisionOption[] | null;
+      selected_option?: string | null;
+      when_decision_id?: string | null;
+      when_option?: string | null;
+      links?: TaskLink[];
+      auto_check?: ChecklistAutoCheck | null;
+      actor?: string;
+      client_mutation_id?: string;
+    },
     nowIso = new Date().toISOString(),
   ): ChecklistItem {
     return this.withTransaction((pendingDeltas) => {
@@ -845,20 +1341,129 @@ export class TaskStore {
         | undefined;
       if (!row) throw new NotFoundError(`Checklist item ${itemId} not found`);
 
+      const nextLabel = patch.label !== undefined ? patch.label.trim() : row.label;
+      if (!nextLabel) throw new ValidationError('Checklist label cannot be empty');
+
+      const nextKind: ChecklistItemKind =
+        patch.kind !== undefined
+          ? patch.kind === 'decision'
+            ? 'decision'
+            : 'step'
+          : row.kind === 'decision'
+            ? 'decision'
+            : 'step';
+
+      const currentOptions = row.options_json
+        ? normalizeDecisionOptions(JSON.parse(row.options_json))
+        : null;
+      let nextOptions =
+        patch.options !== undefined ? normalizeDecisionOptions(patch.options) : currentOptions;
+      let nextSelectedOption = row.selected_option ?? null;
+      let nextChecked = patch.checked !== undefined ? (patch.checked ? 1 : 0) : row.checked;
+
+      if (nextKind === 'decision') {
+        if (!nextOptions || nextOptions.length === 0) {
+          throw new ValidationError('Decision checklist item must define at least one option');
+        }
+        if (patch.selected_option !== undefined) {
+          if (patch.selected_option === null || patch.selected_option === '') {
+            nextSelectedOption = null;
+            nextChecked = 0;
+          } else {
+            if (!nextOptions.some((o) => o.key === patch.selected_option)) {
+              throw new ValidationError(`Unknown selected_option "${patch.selected_option}"`);
+            }
+            nextSelectedOption = patch.selected_option;
+            nextChecked = 1;
+          }
+        } else if (patch.checked === false) {
+          nextSelectedOption = null;
+          nextChecked = 0;
+        } else if (nextSelectedOption && !nextOptions.some((o) => o.key === nextSelectedOption)) {
+          nextSelectedOption = null;
+          nextChecked = 0;
+        }
+      } else {
+        nextOptions = null;
+        nextSelectedOption = null;
+      }
+
+      const nextWhenDecisionId =
+        patch.when_decision_id !== undefined
+          ? patch.when_decision_id?.trim() || null
+          : row.when_decision_id ?? null;
+      let nextWhenOption =
+        patch.when_option !== undefined ? patch.when_option?.trim() || null : row.when_option ?? null;
+      if (!nextWhenDecisionId) {
+        nextWhenOption = null;
+      } else if (!nextWhenOption) {
+        throw new ValidationError('Conditional checklist item must specify when_option');
+      }
+
+      const nextLinksJson =
+        patch.links !== undefined
+          ? JSON.stringify(normalizeChecklistLinks(patch.links))
+          : row.links_json ?? '[]';
+
+      let nextAutoCheck: ChecklistAutoCheck | null = null;
+      if (patch.auto_check !== undefined) {
+        nextAutoCheck = patch.auto_check ? normalizeAutoCheck(patch.auto_check) : null;
+      } else if (row.auto_check_json) {
+        try {
+          nextAutoCheck = normalizeAutoCheck(JSON.parse(row.auto_check_json));
+        } catch {
+          nextAutoCheck = null;
+        }
+        // If human manually checks an armed auto-check step, disarm it
+        if (nextAutoCheck && patch.checked === true) {
+          nextAutoCheck = {
+            ...nextAutoCheck,
+            armed_at: null,
+            expires_at: null,
+          };
+        }
+      }
+
       this.db
         .prepare(
-          'UPDATE checklist_items SET label = ?, checked = ?, position = ?, updated_at = ? WHERE id = ?',
+          `UPDATE checklist_items SET
+            label = ?, checked = ?, position = ?,
+            kind = ?, options_json = ?, selected_option = ?,
+            when_decision_id = ?, when_option = ?, links_json = ?, auto_check_json = ?, updated_at = ?
+          WHERE id = ?`,
         )
         .run(
-          patch.label !== undefined ? patch.label.trim() : row.label,
-          patch.checked !== undefined ? (patch.checked ? 1 : 0) : row.checked,
+          nextLabel,
+          nextChecked,
           patch.position ?? row.position,
+          nextKind,
+          nextOptions ? JSON.stringify(nextOptions) : null,
+          nextSelectedOption,
+          nextWhenDecisionId,
+          nextWhenOption,
+          nextLinksJson,
+          nextAutoCheck ? JSON.stringify(nextAutoCheck) : null,
           nowIso,
           itemId,
         );
       this.db
         .prepare('UPDATE tasks SET rev = rev + 1, updated_at = ? WHERE id = ?')
         .run(nowIso, row.task_id);
+
+      if (nextKind === 'decision' && (row.selected_option ?? null) !== nextSelectedOption) {
+        this.recordEvent(
+          row.task_id,
+          patch.actor ?? getOwnerActor(),
+          'decision_changed',
+          {
+            item_id: itemId,
+            label: nextLabel,
+            from: row.selected_option ?? null,
+            to: nextSelectedOption,
+          },
+          nowIso,
+        );
+      }
 
       const item = mapChecklistRow(
         this.db.prepare('SELECT * FROM checklist_items WHERE id = ?').get(itemId) as unknown as RawChecklistRow,
@@ -886,6 +1491,366 @@ export class TaskStore {
       this.recordDelta(pendingDeltas, 'checklist', itemId, 'delete', { id: itemId, task_id: row.task_id }, nowIso);
       this.recordDelta(pendingDeltas, 'task', row.task_id, 'upsert', task as unknown as Record<string, unknown>, nowIso);
       return { deleted: true, id: itemId };
+    });
+  }
+
+  getChecklistItem(itemId: string): ChecklistItem {
+    const row = this.db.prepare('SELECT * FROM checklist_items WHERE id = ?').get(itemId) as unknown as
+      | RawChecklistRow
+      | undefined;
+    if (!row) throw new NotFoundError(`Checklist item ${itemId} not found`);
+    return mapChecklistRow(row);
+  }
+
+  private syncLinkedParentChecklistInternal(
+    childId: string,
+    childStatus: TaskStatus,
+    childTitle: string | undefined,
+    pendingDeltas: SyncDelta[],
+    nowIso: string,
+  ): void {
+    const row = this.db
+      .prepare('SELECT * FROM checklist_items WHERE child_task_id = ?')
+      .get(childId) as unknown as RawChecklistRow | undefined;
+    if (!row) return;
+    const wantChecked = TERMINAL_STATUSES.has(childStatus) ? 1 : 0;
+    const wantLabel = childTitle && childTitle.trim() ? childTitle.trim() : row.label;
+    if (row.checked === wantChecked && row.label === wantLabel) return;
+
+    this.db
+      .prepare('UPDATE checklist_items SET checked = ?, label = ?, updated_at = ? WHERE id = ?')
+      .run(wantChecked, wantLabel, nowIso, row.id);
+    this.db
+      .prepare('UPDATE tasks SET rev = rev + 1, updated_at = ? WHERE id = ?')
+      .run(nowIso, row.task_id);
+
+    const updatedItem = mapChecklistRow(
+      this.db.prepare('SELECT * FROM checklist_items WHERE id = ?').get(row.id) as unknown as RawChecklistRow,
+    );
+    const parentView = this.getTask(row.task_id, nowIso);
+    this.recordDelta(
+      pendingDeltas,
+      'checklist',
+      row.id,
+      'upsert',
+      updatedItem as unknown as Record<string, unknown>,
+      nowIso,
+    );
+    this.recordDelta(
+      pendingDeltas,
+      'task',
+      row.task_id,
+      'upsert',
+      parentView as unknown as Record<string, unknown>,
+      nowIso,
+    );
+  }
+
+  unpackChecklistItem(
+    itemId: string,
+    input: UnpackStepInput = {},
+    draft?: UnpackPlanDraft | null,
+    nowIso = new Date().toISOString(),
+  ): { parent: TaskView; child: TaskView } {
+    return this.withTransaction((pendingDeltas) => {
+      const cached = this.checkIdempotency<{ parent: TaskView; child: TaskView }>(
+        input.client_mutation_id,
+      );
+      if (cached) return cached;
+
+      const row = this.db.prepare('SELECT * FROM checklist_items WHERE id = ?').get(itemId) as unknown as
+        | RawChecklistRow
+        | undefined;
+      if (!row) throw new NotFoundError(`Checklist item ${itemId} not found`);
+
+      if (row.kind === 'decision') {
+        throw new ValidationError('Decision checklist items cannot be unpacked into sub-tasks');
+      }
+      if (row.child_task_id) {
+        throw new ConflictError(`Checklist item ${itemId} is already unpacked into a sub-task`, {
+          child_task_id: row.child_task_id,
+        });
+      }
+
+      const parentRow = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(row.task_id) as unknown as
+        | RawTaskRow
+        | undefined;
+      if (!parentRow) throw new NotFoundError(`Parent task ${row.task_id} not found`);
+      const parent = mapTaskRow(parentRow);
+      if (parent.parent_id) {
+        throw new ValidationError('Nested unpacking beyond 1 level is not supported');
+      }
+
+      const stepItem = mapChecklistRow(row);
+      const actor = input.actor ?? getOwnerActor();
+      const childId = generateId('tm');
+      const childNum = this.allocateTaskNum();
+      const isAlreadyChecked = Boolean(row.checked);
+      const childStatus: TaskStatus = isAlreadyChecked ? 'done' : 'ready';
+      const plannedFor = !isAlreadyChecked && input.plan_today ? toLocalDateKey(nowIso) : null;
+
+      // Inherit step links + draft-selected parent links + parent Gmail source link
+      const mergedLinks: TaskLink[] = [];
+      const seenUrls = new Set<string>();
+      const pushLink = (link: TaskLink) => {
+        const url = link.url.trim();
+        if (!url || seenUrls.has(url)) return;
+        seenUrls.add(url);
+        mergedLinks.push(link);
+      };
+      for (const l of stepItem.links ?? []) pushLink(l);
+      for (const l of draft?.links ?? []) pushLink(l);
+      for (const l of parent.links) {
+        if (l.kind === 'gmail' || l.url.includes('mail.google.com')) {
+          pushLink(l);
+        }
+      }
+
+      const childNotes = draft?.guidance?.trim() ?? '';
+      const childDoneWhen = draft?.done_when?.trim() || null;
+
+      this.db
+        .prepare(
+          `INSERT INTO tasks (
+            id, num, source_kind, external_ref, parent_id, title, notes, area, component,
+            tags_json, is_list, status, owner_type, assignee, size, priority,
+            defer_at, planned_for, day_slot, deadline_at, rrule, recurrence_mode,
+            done_when, links_json, rev, created_at, updated_at, closed_at
+          ) VALUES (?, ?, 'local', NULL, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?, 1, ?, ?, ?)`,
+        )
+        .run(
+          childId,
+          childNum,
+          parent.id,
+          row.label.trim(),
+          childNotes,
+          normalizeAreaValue(parent.area),
+          parent.component,
+          JSON.stringify(parent.tags),
+          childStatus,
+          parent.owner_type,
+          parent.assignee,
+          parent.priority,
+          plannedFor,
+          childDoneWhen,
+          JSON.stringify(mergedLinks),
+          nowIso,
+          nowIso,
+          isAlreadyChecked ? nowIso : null,
+        );
+
+      if (draft?.checklist && draft.checklist.length > 0) {
+        this.replaceChecklistInternal(childId, draft.checklist, nowIso);
+      }
+
+      this.db
+        .prepare('UPDATE checklist_items SET child_task_id = ?, updated_at = ? WHERE id = ?')
+        .run(childId, nowIso, itemId);
+      this.db
+        .prepare('UPDATE tasks SET rev = rev + 1, updated_at = ? WHERE id = ?')
+        .run(nowIso, parent.id);
+
+      this.recordEvent(
+        parent.id,
+        actor,
+        'step_unpacked',
+        {
+          item_id: itemId,
+          child_task_id: childId,
+          child_num: childNum,
+          mode: draft ? 'ollama' : input.mode ?? 'empty',
+          detail_level: draft?.detail_level ?? null,
+        },
+        nowIso,
+      );
+      this.recordEvent(
+        childId,
+        actor,
+        'unpacked_from_step',
+        {
+          parent_task_id: parent.id,
+          parent_num: parent.num,
+          item_id: itemId,
+          detail_level: draft?.detail_level ?? null,
+          model: draft?.model ?? null,
+          used_gmail_context: Boolean(draft?.used_gmail_context),
+          used_monarch_context: Boolean(draft?.used_monarch_context),
+        },
+        nowIso,
+      );
+
+      const updatedItem = mapChecklistRow(
+        this.db.prepare('SELECT * FROM checklist_items WHERE id = ?').get(itemId) as unknown as RawChecklistRow,
+      );
+      const childView = this.getTask(childId, nowIso);
+      const parentView = this.getTask(parent.id, nowIso);
+
+      this.recordDelta(pendingDeltas, 'checklist', itemId, 'upsert', updatedItem as unknown as Record<string, unknown>, nowIso);
+      this.recordDelta(pendingDeltas, 'task', childId, 'upsert', childView as unknown as Record<string, unknown>, nowIso);
+      this.recordDelta(pendingDeltas, 'task', parent.id, 'upsert', parentView as unknown as Record<string, unknown>, nowIso);
+
+      const result = { parent: parentView, child: childView };
+      this.saveIdempotency(input.client_mutation_id, result, nowIso);
+      return result;
+    });
+  }
+
+  applyPlanDraftToTask(
+    taskRef: string,
+    draft: UnpackPlanDraft,
+    options?: { replace_checklist?: boolean; actor?: string },
+    nowIso = new Date().toISOString(),
+  ): TaskView {
+    return this.withTransaction((pendingDeltas) => {
+      const id = this.resolveTaskId(taskRef);
+      const current = this.getTask(id, nowIso);
+      const actor = options?.actor ?? getOwnerActor();
+
+      const mergedLinks: TaskLink[] = [...current.links];
+      const seenUrls = new Set(mergedLinks.map((l) => l.url.trim()));
+      for (const l of draft.links) {
+        const url = l.url.trim();
+        if (!url || seenUrls.has(url)) continue;
+        seenUrls.add(url);
+        mergedLinks.push(l);
+      }
+
+      const nextNotes = draft.guidance.trim() || current.notes;
+      const nextDoneWhen = draft.done_when?.trim() || current.done_when;
+
+      this.db
+        .prepare(
+          'UPDATE tasks SET notes = ?, done_when = ?, links_json = ?, rev = rev + 1, updated_at = ? WHERE id = ?',
+        )
+        .run(nextNotes, nextDoneWhen, JSON.stringify(mergedLinks), nowIso, id);
+
+      if (draft.checklist.length > 0 && (options?.replace_checklist !== false || current.checklist.length === 0)) {
+        this.replaceChecklistInternal(id, draft.checklist, nowIso);
+      }
+
+      this.recordEvent(
+        id,
+        actor,
+        'plan_draft_applied',
+        {
+          detail_level: draft.detail_level,
+          model: draft.model ?? null,
+          used_gmail_context: Boolean(draft.used_gmail_context),
+          used_monarch_context: Boolean(draft.used_monarch_context),
+          step_count: draft.checklist.length,
+        },
+        nowIso,
+      );
+
+      const view = this.getTask(id, nowIso);
+      this.recordDelta(pendingDeltas, 'task', id, 'upsert', view as unknown as Record<string, unknown>, nowIso);
+      return view;
+    });
+  }
+
+  foldBackChildTask(
+    childRef: string,
+    input: FoldBackInput = {},
+    nowIso = new Date().toISOString(),
+  ): { parent: TaskView; deleted_child_id: string } {
+    return this.withTransaction((pendingDeltas) => {
+      const cached = this.checkIdempotency<{ parent: TaskView; deleted_child_id: string }>(
+        input.client_mutation_id,
+      );
+      if (cached) return cached;
+
+      const childId = this.resolveTaskId(childRef);
+      const child = this.getTask(childId, nowIso);
+      const linkedRow = this.db
+        .prepare('SELECT * FROM checklist_items WHERE child_task_id = ?')
+        .get(childId) as unknown as RawChecklistRow | undefined;
+      if (!linkedRow) {
+        throw new ValidationError(`Task #${child.num} is not linked to a parent checklist step`);
+      }
+
+      const parent = this.getTask(linkedRow.task_id, nowIso);
+      const actor = input.actor ?? getOwnerActor();
+      const stepItem = mapChecklistRow(linkedRow);
+
+      // Merge non-parent-duplicate links back onto the step
+      const parentLinkUrls = new Set(parent.links.map((l) => l.url.trim()));
+      const stepLinks: TaskLink[] = [...(stepItem.links ?? [])];
+      const stepLinkUrls = new Set(stepLinks.map((l) => l.url.trim()));
+      for (const l of child.links) {
+        const url = l.url.trim();
+        if (!url || stepLinkUrls.has(url) || parentLinkUrls.has(url)) continue;
+        stepLinkUrls.add(url);
+        stepLinks.push(l);
+      }
+
+      let nextParentNotes = parent.notes;
+      if (input.preserve_notes !== false) {
+        const parts: string[] = [];
+        if (child.notes.trim()) parts.push(child.notes.trim());
+        if (child.done_when?.trim()) parts.push(`Done when: ${child.done_when.trim()}`);
+        const unchecked = child.checklist.filter((c) => !c.checked);
+        if (unchecked.length > 0) {
+          parts.push(unchecked.map((c) => `- [ ] ${c.label}`).join('\n'));
+        }
+        if (parts.length > 0) {
+          const block = `### Folded from #${child.num}: ${child.title}\n${parts.join('\n')}`;
+          nextParentNotes = nextParentNotes.trim()
+            ? `${nextParentNotes.trim()}\n\n${block}`
+            : block;
+        }
+      }
+
+      const nextChecked = TERMINAL_STATUSES.has(child.status) ? 1 : 0;
+      this.db
+        .prepare(
+          'UPDATE checklist_items SET child_task_id = NULL, label = ?, checked = ?, links_json = ?, updated_at = ? WHERE id = ?',
+        )
+        .run(child.title, nextChecked, JSON.stringify(stepLinks), nowIso, linkedRow.id);
+
+      this.db.prepare('DELETE FROM tasks WHERE id = ?').run(childId);
+
+      this.db
+        .prepare('UPDATE tasks SET notes = ?, rev = rev + 1, updated_at = ? WHERE id = ?')
+        .run(nextParentNotes, nowIso, parent.id);
+
+      this.recordEvent(
+        parent.id,
+        actor,
+        'subtask_folded_back',
+        {
+          item_id: linkedRow.id,
+          folded_task_id: childId,
+          folded_task_num: child.num,
+          preserved_notes: input.preserve_notes !== false,
+        },
+        nowIso,
+      );
+
+      const updatedItem = mapChecklistRow(
+        this.db.prepare('SELECT * FROM checklist_items WHERE id = ?').get(linkedRow.id) as unknown as RawChecklistRow,
+      );
+      const updatedParent = this.getTask(parent.id, nowIso);
+      this.recordDelta(pendingDeltas, 'task', childId, 'delete', { id: childId }, nowIso);
+      this.recordDelta(
+        pendingDeltas,
+        'checklist',
+        linkedRow.id,
+        'upsert',
+        updatedItem as unknown as Record<string, unknown>,
+        nowIso,
+      );
+      this.recordDelta(
+        pendingDeltas,
+        'task',
+        parent.id,
+        'upsert',
+        updatedParent as unknown as Record<string, unknown>,
+        nowIso,
+      );
+
+      const result = { parent: updatedParent, deleted_child_id: childId };
+      this.saveIdempotency(input.client_mutation_id, result, nowIso);
+      return result;
     });
   }
 
@@ -1177,7 +2142,7 @@ export class TaskStore {
         input.assignee !== undefined
           ? input.assignee
           : input.to === 'human'
-            ? 'human'
+            ? getOwnerActor()
             : row.assignee;
 
       if (input.release_lease !== false) {
@@ -1193,7 +2158,7 @@ export class TaskStore {
 
       this.recordEvent(
         id,
-        input.actor ?? 'human',
+        input.actor ?? getOwnerActor(),
         'task_handoff',
         { to: input.to, assignee: nextAssignee, reason: input.reason.trim() },
         nowIso,
@@ -1216,18 +2181,28 @@ export class TaskStore {
       if (cached) return cached;
 
       const id = this.resolveTaskId(ref);
+      const prevRow = this.db.prepare('SELECT status FROM tasks WHERE id = ?').get(id) as
+        | { status: TaskStatus }
+        | undefined;
+      const previousStatus: TaskStatus =
+        (typeof input.proof?.previous_status === 'string'
+          ? (input.proof.previous_status as TaskStatus)
+          : undefined) ??
+        (prevRow && prevRow.status !== 'in_review' ? prevRow.status : 'ready');
+      const enrichedProof = { ...input.proof, previous_status: previousStatus };
+
       this.db.prepare('DELETE FROM agent_leases WHERE task_id = ?').run(id);
       this.db
         .prepare(
-          "UPDATE tasks SET status = 'in_review', assignee = 'human', rev = rev + 1, updated_at = ? WHERE id = ?",
+          "UPDATE tasks SET status = 'in_review', assignee = ?, rev = rev + 1, updated_at = ? WHERE id = ?",
         )
-        .run(nowIso, id);
+        .run(getOwnerActor(), nowIso, id);
 
       this.recordEvent(
         id,
         input.actor,
         'submitted_for_review',
-        { proof: input.proof, note: input.note ?? null },
+        { proof: enrichedProof, note: input.note ?? null },
         nowIso,
       );
 
@@ -1258,10 +2233,11 @@ export class TaskStore {
 
       const current = mapTaskRow(row);
       const targetStatus = input.status ?? 'done';
-      const actor = input.actor ?? 'human';
+      const actor = input.actor ?? getOwnerActor();
 
       // Enforce closed-loop verification when an agent completes a task that specifies done_when
-      const isHumanActor = actor === 'human' || actor.startsWith('human:');
+      const isHumanActor =
+        actor === getOwnerActor() || actor === 'human' || actor.startsWith('human:');
       if (
         targetStatus === 'done' &&
         current.done_when &&
@@ -1274,6 +2250,24 @@ export class TaskStore {
       }
 
       this.db.prepare('DELETE FROM agent_leases WHERE task_id = ?').run(id);
+      // Disarm any armed auto-check watchers when closing (hard finish stops listening)
+      const chkRows = this.db
+        .prepare('SELECT id, auto_check_json FROM checklist_items WHERE task_id = ? AND auto_check_json IS NOT NULL')
+        .all(id) as unknown as Array<{ id: string; auto_check_json: string | null }>;
+      for (const cr of chkRows) {
+        if (!cr.auto_check_json) continue;
+        try {
+          const parsed = normalizeAutoCheck(JSON.parse(cr.auto_check_json));
+          if (parsed && (parsed.armed_at || parsed.expires_at)) {
+            const disarmed: ChecklistAutoCheck = { ...parsed, armed_at: null, expires_at: null };
+            this.db
+              .prepare('UPDATE checklist_items SET auto_check_json = ?, updated_at = ? WHERE id = ?')
+              .run(JSON.stringify(disarmed), nowIso, cr.id);
+          }
+        } catch {
+          // ignore malformed json
+        }
+      }
       this.db
         .prepare('UPDATE tasks SET status = ?, rev = rev + 1, updated_at = ?, closed_at = ? WHERE id = ?')
         .run(targetStatus, nowIso, nowIso, id);
@@ -1289,6 +2283,65 @@ export class TaskStore {
         { proof: input.proof ?? null, note: input.note ?? null, close_reason: closeReason },
         nowIso,
       );
+
+      // Sync completion state back to any parent checklist step linked to this child task
+      this.syncLinkedParentChecklistInternal(id, targetStatus, undefined, pendingDeltas, nowIso);
+
+      // Handle open child tasks when completing a parent task
+      if (input.cascade_children === 'close' || input.cascade_children === 'detach') {
+        const openChildren = this.db
+          .prepare("SELECT id, num, source_kind FROM tasks WHERE parent_id = ? AND status NOT IN ('done', 'wont_do')")
+          .all(id) as Array<{ id: string; num: number; source_kind: TaskRecord['source_kind'] }>;
+        for (const child of openChildren) {
+          if (input.cascade_children === 'close') {
+            this.db.prepare('DELETE FROM agent_leases WHERE task_id = ?').run(child.id);
+            this.db
+              .prepare('UPDATE tasks SET status = ?, rev = rev + 1, updated_at = ?, closed_at = ? WHERE id = ?')
+              .run(targetStatus, nowIso, nowIso, child.id);
+            this.db
+              .prepare('UPDATE checklist_items SET checked = 1, updated_at = ? WHERE child_task_id = ?')
+              .run(nowIso, child.id);
+            this.enqueueExtPushInternal(child.id, child.source_kind, actor, 'close', { reason: closeReason }, nowIso);
+            this.recordEvent(
+              child.id,
+              actor,
+              targetStatus === 'done' ? 'task_completed' : 'task_wont_do',
+              { cascaded_from_parent_id: id, close_reason: closeReason },
+              nowIso,
+            );
+            const childView = this.getTask(child.id, nowIso);
+            this.recordDelta(pendingDeltas, 'lease', child.id, 'delete', { task_id: child.id }, nowIso);
+            this.recordDelta(
+              pendingDeltas,
+              'task',
+              child.id,
+              'upsert',
+              childView as unknown as Record<string, unknown>,
+              nowIso,
+            );
+          } else {
+            this.db
+              .prepare('UPDATE tasks SET parent_id = NULL, rev = rev + 1, updated_at = ? WHERE id = ?')
+              .run(nowIso, child.id);
+            this.recordEvent(
+              child.id,
+              actor,
+              'detached_from_parent',
+              { former_parent_id: id },
+              nowIso,
+            );
+            const childView = this.getTask(child.id, nowIso);
+            this.recordDelta(
+              pendingDeltas,
+              'task',
+              child.id,
+              'upsert',
+              childView as unknown as Record<string, unknown>,
+              nowIso,
+            );
+          }
+        }
+      }
 
       let nextOccurrence: TaskView | null = null;
       if (current.rrule) {
@@ -1336,16 +2389,55 @@ export class TaskStore {
               nowIso,
             );
 
-          // Copy checklist items unchecked for next cycle
+          // Copy checklist items unchecked (and decisions undecided) for next cycle
           const oldItems = this.db
-            .prepare('SELECT label, position FROM checklist_items WHERE task_id = ? ORDER BY position ASC')
-            .all(id) as unknown as Array<{ label: string; position: number }>;
+            .prepare('SELECT * FROM checklist_items WHERE task_id = ? ORDER BY position ASC')
+            .all(id) as unknown as RawChecklistRow[];
+          const idMap = new Map<string, string>();
           for (const item of oldItems) {
+            idMap.set(item.id, generateId('chk'));
+          }
+          // Insert unconditional rows first, then conditional rows so FK holds
+          const copyOrder = [
+            ...oldItems.filter((i) => !i.when_decision_id),
+            ...oldItems.filter((i) => Boolean(i.when_decision_id)),
+          ];
+          for (const item of copyOrder) {
+            const newId = idMap.get(item.id)!;
+            const mappedParent = item.when_decision_id ? idMap.get(item.when_decision_id) ?? null : null;
+            let clonedAutoCheckJson: string | null = null;
+            if (item.auto_check_json) {
+              try {
+                const parsedAuto = normalizeAutoCheck(JSON.parse(item.auto_check_json));
+                if (parsedAuto) {
+                  clonedAutoCheckJson = JSON.stringify(resetAutoCheckForRecurrence(parsedAuto));
+                }
+              } catch {
+                clonedAutoCheckJson = null;
+              }
+            }
             this.db
               .prepare(
-                'INSERT INTO checklist_items (id, task_id, label, checked, position, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)',
+                `INSERT INTO checklist_items (
+                  id, task_id, label, checked, position,
+                  kind, options_json, selected_option, when_decision_id, when_option, links_json, auto_check_json,
+                  created_at, updated_at
+                ) VALUES (?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
               )
-              .run(generateId('chk'), nextId, item.label, item.position, nowIso, nowIso);
+              .run(
+                newId,
+                nextId,
+                item.label,
+                item.position,
+                item.kind ?? 'step',
+                item.options_json ?? null,
+                mappedParent,
+                mappedParent ? item.when_option ?? null : null,
+                item.links_json ?? '[]',
+                clonedAutoCheckJson,
+                nowIso,
+                nowIso,
+              );
           }
 
           this.recordEvent(nextId, 'system', 'recurrence_spawned', { previous_task_id: id }, nowIso);
@@ -1368,6 +2460,276 @@ export class TaskStore {
       this.saveIdempotency(input.client_mutation_id, result, nowIso);
       return result;
     });
+  }
+
+  /**
+   * Soft Finish: snooze a task until an active-branch auto_check confirmation arrives
+   * (or until timeout_hours elapses, at which point sweepExpiredAutoChecks reawakens it).
+   */
+  softFinishTask(
+    ref: string,
+    input: {
+      item_id?: string;
+      timeout_hours?: number;
+      actor?: string;
+      client_mutation_id?: string;
+    } = {},
+    nowIso = new Date().toISOString(),
+  ): TaskView {
+    return this.withTransaction((pendingDeltas) => {
+      const cached = this.checkIdempotency<TaskView>(input.client_mutation_id);
+      if (cached) return cached;
+
+      const id = this.resolveTaskId(ref);
+      const task = this.getTask(id, nowIso);
+      if (TERMINAL_STATUSES.has(task.status)) {
+        throw new ValidationError(`Task #${task.num} is already closed`);
+      }
+
+      const visibleAuto = getVisibleAutoCheckItems(task.checklist).filter((i) => !i.checked);
+      const target = input.item_id
+        ? visibleAuto.find((i) => i.id === input.item_id)
+        : visibleAuto[0];
+      if (!target || !target.auto_check) {
+        throw new ValidationError(
+          `Task #${task.num} has no active unchecked auto-check step to soft-finish`,
+        );
+      }
+
+      const timeoutHours =
+        input.timeout_hours && Number.isFinite(input.timeout_hours) && input.timeout_hours > 0
+          ? input.timeout_hours
+          : target.auto_check.timeout_hours ?? DEFAULT_AUTO_CHECK_TIMEOUT_HOURS;
+      const nowMs = new Date(nowIso).getTime();
+      const expiresAt = new Date(nowMs + timeoutHours * 3_600_000).toISOString();
+
+      const armedAuto: ChecklistAutoCheck = {
+        ...target.auto_check,
+        timeout_hours: timeoutHours,
+        armed_at: nowIso,
+        expires_at: expiresAt,
+        timed_out_at: null,
+        matched_at: null,
+        matched_proof: null,
+      };
+
+      this.db
+        .prepare('UPDATE checklist_items SET auto_check_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(armedAuto), nowIso, target.id);
+
+      this.db
+        .prepare(
+          "UPDATE tasks SET status = 'deferred', defer_at = ?, rev = rev + 1, updated_at = ? WHERE id = ?",
+        )
+        .run(expiresAt, nowIso, id);
+
+      this.recordEvent(
+        id,
+        input.actor ?? getOwnerActor(),
+        'soft_finished',
+        {
+          item_id: target.id,
+          label: target.label,
+          timeout_hours: timeoutHours,
+          expires_at: expiresAt,
+        },
+        nowIso,
+      );
+
+      const updatedItem = mapChecklistRow(
+        this.db.prepare('SELECT * FROM checklist_items WHERE id = ?').get(target.id) as unknown as RawChecklistRow,
+      );
+      const view = this.getTask(id, nowIso);
+      this.recordDelta(pendingDeltas, 'checklist', target.id, 'upsert', updatedItem as unknown as Record<string, unknown>, nowIso);
+      this.recordDelta(pendingDeltas, 'task', id, 'upsert', view as unknown as Record<string, unknown>, nowIso);
+      this.saveIdempotency(input.client_mutation_id, view, nowIso);
+      return view;
+    });
+  }
+
+  /** Cancel an active Soft Finish snooze and return the task to Today/Ready immediately. */
+  wakeSoftFinishedTask(
+    ref: string,
+    input: { actor?: string; client_mutation_id?: string } = {},
+    nowIso = new Date().toISOString(),
+  ): TaskView {
+    return this.withTransaction((pendingDeltas) => {
+      const cached = this.checkIdempotency<TaskView>(input.client_mutation_id);
+      if (cached) return cached;
+
+      const id = this.resolveTaskId(ref);
+      const task = this.getTask(id, nowIso);
+      if (TERMINAL_STATUSES.has(task.status)) return task;
+
+      const chkRows = this.db
+        .prepare('SELECT * FROM checklist_items WHERE task_id = ? AND auto_check_json IS NOT NULL')
+        .all(id) as unknown as RawChecklistRow[];
+      for (const row of chkRows) {
+        if (!row.auto_check_json) continue;
+        try {
+          const parsed = normalizeAutoCheck(JSON.parse(row.auto_check_json));
+          if (parsed && (parsed.armed_at || parsed.expires_at)) {
+            const disarmed: ChecklistAutoCheck = { ...parsed, armed_at: null, expires_at: null };
+            this.db
+              .prepare('UPDATE checklist_items SET auto_check_json = ?, updated_at = ? WHERE id = ?')
+              .run(JSON.stringify(disarmed), nowIso, row.id);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const todayKey = toLocalDateKey(nowIso);
+      this.db
+        .prepare(
+          "UPDATE tasks SET status = 'ready', defer_at = NULL, planned_for = COALESCE(planned_for, ?), rev = rev + 1, updated_at = ? WHERE id = ?",
+        )
+        .run(todayKey, nowIso, id);
+
+      this.recordEvent(id, input.actor ?? getOwnerActor(), 'auto_check_woken', {}, nowIso);
+      const view = this.getTask(id, nowIso);
+      this.recordDelta(pendingDeltas, 'task', id, 'upsert', view as unknown as Record<string, unknown>, nowIso);
+      this.saveIdempotency(input.client_mutation_id, view, nowIso);
+      return view;
+    });
+  }
+
+  /**
+   * Find soft-finished tasks whose auto_check deadline (expires_at) has elapsed without confirmation.
+   * Reawakens them into Today/Ready and appends an investigation follow-up step.
+   */
+  sweepExpiredAutoChecks(
+    nowIso = new Date().toISOString(),
+  ): Array<{ task: TaskView; item: ChecklistItem; followupItem: ChecklistItem | null }> {
+    const nowMs = new Date(nowIso).getTime();
+    const todayKey = toLocalDateKey(nowIso);
+    const openRows = this.db
+      .prepare("SELECT * FROM tasks WHERE status NOT IN ('done', 'wont_do')")
+      .all() as unknown as RawTaskRow[];
+
+    const woken: Array<{ task: TaskView; item: ChecklistItem; followupItem: ChecklistItem | null }> = [];
+
+    for (const rawTask of openRows) {
+      const task = this.hydrateTask(rawTask, nowIso);
+      const expiredItems = getVisibleAutoCheckItems(task.checklist).filter((item) => {
+        const ac = item.auto_check;
+        if (!ac || item.checked || !ac.armed_at || !ac.expires_at || ac.matched_at) return false;
+        return new Date(ac.expires_at).getTime() <= nowMs;
+      });
+      if (expiredItems.length === 0) continue;
+
+      const result = this.withTransaction((pendingDeltas) => {
+        const target = expiredItems[0];
+        const ac = target.auto_check!;
+        const timeoutHours = ac.timeout_hours ?? DEFAULT_AUTO_CHECK_TIMEOUT_HOURS;
+        const timedOutAuto: ChecklistAutoCheck = {
+          ...ac,
+          armed_at: null,
+          expires_at: null,
+          timed_out_at: nowIso,
+        };
+
+        this.db
+          .prepare('UPDATE checklist_items SET auto_check_json = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(timedOutAuto), nowIso, target.id);
+
+        const followupLabel =
+          ac.followup_label?.trim() ||
+          `Investigate missing confirmation email (no reply after ${timeoutHours}h)`;
+        const existingFollowup = task.checklist.find(
+          (c) =>
+            !c.checked &&
+            c.label.trim().toLowerCase() === followupLabel.toLowerCase() &&
+            (c.when_decision_id ?? null) === (target.when_decision_id ?? null) &&
+            (c.when_option ?? null) === (target.when_option ?? null),
+        );
+
+        let followupItem: ChecklistItem | null = existingFollowup ?? null;
+        if (!existingFollowup) {
+          const maxRow = this.db
+            .prepare('SELECT COALESCE(MAX(position), -1) AS max_pos FROM checklist_items WHERE task_id = ?')
+            .get(task.id) as { max_pos: number };
+          const fId = generateId('chk');
+          const fLinks = ac.followup_links ?? target.links ?? [];
+          this.db
+            .prepare(
+              `INSERT INTO checklist_items (
+                id, task_id, label, checked, position,
+                kind, options_json, selected_option, when_decision_id, when_option, links_json, auto_check_json,
+                created_at, updated_at
+              ) VALUES (?, ?, ?, 0, ?, 'step', NULL, NULL, ?, ?, ?, NULL, ?, ?)`,
+            )
+            .run(
+              fId,
+              task.id,
+              followupLabel,
+              Number(maxRow.max_pos) + 1,
+              target.when_decision_id ?? null,
+              target.when_option ?? null,
+              JSON.stringify(fLinks),
+              nowIso,
+              nowIso,
+            );
+          followupItem = mapChecklistRow(
+            this.db.prepare('SELECT * FROM checklist_items WHERE id = ?').get(fId) as unknown as RawChecklistRow,
+          );
+          this.recordDelta(
+            pendingDeltas,
+            'checklist',
+            fId,
+            'upsert',
+            followupItem as unknown as Record<string, unknown>,
+            nowIso,
+          );
+        }
+
+        this.db
+          .prepare(
+            "UPDATE tasks SET status = 'ready', defer_at = NULL, planned_for = ?, rev = rev + 1, updated_at = ? WHERE id = ?",
+          )
+          .run(todayKey, nowIso, task.id);
+
+        this.recordEvent(
+          task.id,
+          'verifier:auto-check',
+          'auto_check_timed_out',
+          {
+            item_id: target.id,
+            label: target.label,
+            timeout_hours: timeoutHours,
+            followup_label: followupLabel,
+          },
+          nowIso,
+        );
+
+        const updatedTarget = mapChecklistRow(
+          this.db.prepare('SELECT * FROM checklist_items WHERE id = ?').get(target.id) as unknown as RawChecklistRow,
+        );
+        const updatedTask = this.getTask(task.id, nowIso);
+        this.recordDelta(
+          pendingDeltas,
+          'checklist',
+          target.id,
+          'upsert',
+          updatedTarget as unknown as Record<string, unknown>,
+          nowIso,
+        );
+        this.recordDelta(
+          pendingDeltas,
+          'task',
+          task.id,
+          'upsert',
+          updatedTask as unknown as Record<string, unknown>,
+          nowIso,
+        );
+
+        return { task: updatedTask, item: updatedTarget, followupItem };
+      });
+
+      woken.push(result);
+    }
+
+    return woken;
   }
 
   getLatestSeq(): number {
@@ -1506,5 +2868,171 @@ export class TaskStore {
       owner_type: ownerType,
       status: plannedFor || area !== null ? 'ready' : 'triage',
     };
+  }
+
+  private mapCalendarEventRow(row: Record<string, unknown>): CalendarEventRecord {
+    return {
+      id: String(row.id),
+      calendar_id: String(row.calendar_id),
+      gcal_event_id: String(row.gcal_event_id),
+      summary: String(row.summary),
+      description: String(row.description ?? ''),
+      location: String(row.location ?? ''),
+      start_at: String(row.start_at),
+      end_at: String(row.end_at),
+      all_day: Boolean(row.all_day),
+      status: (row.status as CalendarEventRecord['status']) ?? 'confirmed',
+      html_link: row.html_link ? String(row.html_link) : null,
+      attachments: JSON.parse(String(row.attachments_json ?? '[]')) as TaskLink[],
+      notes: JSON.parse(String(row.notes_json ?? '[]')) as string[],
+      discrepancy: row.discrepancy_json
+        ? (JSON.parse(String(row.discrepancy_json)) as CalendarEventDiscrepancy)
+        : null,
+      synced_at: String(row.synced_at),
+    };
+  }
+
+  upsertCalendarEvents(
+    events: UpsertCalendarEventInput[],
+    options?: { calendarIds?: string[]; windowStart?: string; windowEnd?: string; nowIso?: string },
+  ): { upserted: number; removed: number } {
+    const nowIso = options?.nowIso ?? new Date().toISOString();
+    const keepIds = new Set<string>();
+    const upsertStmt = this.db.prepare(`
+      INSERT INTO calendar_events (
+        id, calendar_id, gcal_event_id, summary, description, location,
+        start_at, end_at, all_day, status, html_link, synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(calendar_id, gcal_event_id) DO UPDATE SET
+        summary = excluded.summary,
+        description = excluded.description,
+        location = excluded.location,
+        start_at = excluded.start_at,
+        end_at = excluded.end_at,
+        all_day = excluded.all_day,
+        status = excluded.status,
+        html_link = excluded.html_link,
+        synced_at = excluded.synced_at
+    `);
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const ev of events) {
+        const id = `cal:${ev.calendar_id}:${ev.gcal_event_id}`;
+        keepIds.add(id);
+        upsertStmt.run(
+          id,
+          ev.calendar_id,
+          ev.gcal_event_id,
+          ev.summary,
+          ev.description ?? '',
+          ev.location ?? '',
+          ev.start_at,
+          ev.end_at,
+          ev.all_day ? 1 : 0,
+          ev.status ?? 'confirmed',
+          ev.html_link ?? null,
+          nowIso,
+        );
+      }
+
+      let removed = 0;
+      if (options?.windowStart && options?.windowEnd) {
+        const existing = this.db
+          .prepare('SELECT id, calendar_id FROM calendar_events WHERE substr(start_at, 1, 10) >= ? AND substr(start_at, 1, 10) <= ?')
+          .all(options.windowStart.slice(0, 10), options.windowEnd.slice(0, 10)) as Array<{ id: string; calendar_id: string }>;
+        const delStmt = this.db.prepare('DELETE FROM calendar_events WHERE id = ?');
+        const calSet = options.calendarIds ? new Set(options.calendarIds) : null;
+        for (const row of existing) {
+          if (calSet && !calSet.has(row.calendar_id)) continue;
+          if (!keepIds.has(row.id)) {
+            delStmt.run(row.id);
+            removed++;
+          }
+        }
+      }
+      this.db.exec('COMMIT');
+      return { upserted: events.length, removed };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  listCalendarEvents(options?: {
+    from?: string;
+    to?: string;
+    includeCancelled?: boolean;
+  }): CalendarEventRecord[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (options?.from) {
+      clauses.push('substr(start_at, 1, 10) >= ?');
+      params.push(options.from.slice(0, 10));
+    }
+    if (options?.to) {
+      clauses.push('substr(start_at, 1, 10) <= ?');
+      params.push(options.to.slice(0, 10));
+    }
+    if (!options?.includeCancelled) {
+      clauses.push("status != 'cancelled'");
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM calendar_events ${where} ORDER BY start_at ASC, summary ASC`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCalendarEventRow(r));
+  }
+
+  getCalendarEvent(id: string): CalendarEventRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM calendar_events WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapCalendarEventRow(row) : null;
+  }
+
+  attachToCalendarEvent(
+    id: string,
+    input: {
+      link?: TaskLink;
+      note?: string;
+      discrepancy?: CalendarEventDiscrepancy | null;
+      clearDiscrepancy?: boolean;
+    },
+  ): CalendarEventRecord {
+    const existing = this.getCalendarEvent(id);
+    if (!existing) {
+      throw new NotFoundError(`Calendar event ${id} not found`);
+    }
+
+    const attachments = [...existing.attachments];
+    if (input.link && !attachments.some((a) => a.url === input.link!.url)) {
+      attachments.push(input.link);
+    }
+
+    const notes = [...existing.notes];
+    const cleanNote = input.note?.trim();
+    if (cleanNote && !notes.includes(cleanNote)) {
+      notes.push(cleanNote);
+    }
+
+    const nextDiscrepancy = input.clearDiscrepancy
+      ? null
+      : input.discrepancy !== undefined
+        ? input.discrepancy
+        : existing.discrepancy;
+
+    this.db
+      .prepare(
+        'UPDATE calendar_events SET attachments_json = ?, notes_json = ?, discrepancy_json = ? WHERE id = ?',
+      )
+      .run(
+        JSON.stringify(attachments),
+        JSON.stringify(notes),
+        nextDiscrepancy ? JSON.stringify(nextDiscrepancy) : null,
+        id,
+      );
+
+    return this.getCalendarEvent(id)!;
   }
 }
