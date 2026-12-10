@@ -11,6 +11,8 @@ import { createApp } from '../src/server/app.ts';
 import {
   computeFlightTimeline,
   computeHeuristicWave,
+  isWithinAirportRadius,
+  recommendAirportSpots,
 } from '../src/shared/flightTimeline.ts';
 
 test('computeFlightTimeline matches Air France CDG->SEA cutoffs and reacts to bag, pace, and fast-track toggles', () => {
@@ -322,4 +324,53 @@ test('departure origin and transport mode adjust leave label and mode overhead m
     (Date.parse(dropoff.leave_home_iso) - Date.parse(parkRide.leave_home_iso)) / 60_000,
   );
   assert.equal(diffMin, 19);
+
+  // Airport proximity detection & marking departure steps done when at airport
+  assert.equal(isWithinAirportRadius('SEA', 47.4502, -122.3088), true);
+  assert.equal(isWithinAirportRadius('SEA', 47.55, -122.37), false);
+
+  const atSea = computeFlightTimeline(
+    { ...base, departure_from: 'home', transport_mode: 'rideshare' },
+    { nowIso: '2026-12-10T12:10:00-08:00', atAirport: true },
+  );
+  assert.equal(atSea.milestones.find((m) => m.key === 'leave_home')?.status, 'done');
+  assert.equal(atSea.milestones.find((m) => m.key === 'airport_arrival')?.status, 'done');
+  assert.equal(atSea.next_action?.key, 'security');
+});
+
+test('recommendAirportSpots applies meal window and free-time rules for SEA dining preferences', () => {
+  const db = openDatabase(':memory:');
+  const store = new TaskStore(db);
+  const spots = store.listAirportSpots('SEA');
+  assert.ok(spots.length >= 4);
+
+  const longBreakfast = recommendAirportSpots(spots, {
+    airportIata: 'SEA',
+    gate: 'A5',
+    freeMinutes: 45,
+    mealWindow: 'breakfast',
+  });
+  assert.equal(longBreakfast[0].spot.name, 'Floret by Café Flora');
+  assert.equal(longBreakfast[0].fits_time, true);
+
+  const shortBreakfast = recommendAirportSpots(spots, {
+    airportIata: 'SEA',
+    gate: 'A5',
+    freeMinutes: 20,
+    mealWindow: 'breakfast',
+  });
+  assert.equal(shortBreakfast[0].spot.name, "McDonald's");
+  assert.equal(shortBreakfast[0].fits_time, true);
+
+  const lunch = recommendAirportSpots(spots, {
+    airportIata: 'SEA',
+    gate: 'A5',
+    freeMinutes: 25,
+    mealWindow: 'lunch',
+  });
+  assert.equal(lunch[0].spot.name, 'Capitol Hill Food Hall');
+  assert.equal(
+    lunch.some((r) => r.spot.name === "McDonald's"),
+    false,
+  );
 });

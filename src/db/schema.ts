@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getConfiguredAreas } from '../server/config.ts';
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 const MIGRATION_V1 = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -326,6 +326,145 @@ function applyV10Migration(db: DatabaseSync): void {
   ensureFlightColumn(db, 'transport_mode', "TEXT NOT NULL DEFAULT 'rideshare'");
 }
 
+const MIGRATION_V11 = `
+CREATE TABLE IF NOT EXISTS airport_spots (
+  id TEXT PRIMARY KEY,
+  airport_iata TEXT NOT NULL,
+  name TEXT NOT NULL,
+  concourse TEXT,
+  gate_hint TEXT,
+  meals_json TEXT NOT NULL DEFAULT '["any"]',
+  min_minutes INTEGER NOT NULL DEFAULT 20,
+  max_minutes INTEGER,
+  pace TEXT NOT NULL DEFAULT 'medium',
+  priority INTEGER NOT NULL DEFAULT 50,
+  notes TEXT NOT NULL DEFAULT '',
+  maps_query TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_airport_spots_iata ON airport_spots(airport_iata, priority DESC);
+`;
+
+const DEFAULT_AIRPORT_SPOTS: Array<{
+  id: string;
+  airport_iata: string;
+  name: string;
+  concourse: string;
+  gate_hint: string;
+  meals: string[];
+  min_minutes: number;
+  max_minutes: number | null;
+  pace: string;
+  priority: number;
+  notes: string;
+  maps_query: string;
+}> = [
+  {
+    id: 'spot_sea_floret',
+    airport_iata: 'SEA',
+    name: 'Floret by Café Flora',
+    concourse: 'A',
+    gate_hint: 'Gate A1',
+    meals: ['breakfast', 'lunch'],
+    min_minutes: 35,
+    max_minutes: null,
+    pace: 'sitdown',
+    priority: 95,
+    notes: 'Favorite sit-down breakfast when you have enough time to wait.',
+    maps_query: 'Floret by Cafe Flora Seattle-Tacoma International Airport',
+  },
+  {
+    id: 'spot_sea_mcdonalds',
+    airport_iata: 'SEA',
+    name: "McDonald's",
+    concourse: 'B',
+    gate_hint: 'Concourse B / Central',
+    meals: ['breakfast'],
+    min_minutes: 12,
+    max_minutes: 34,
+    pace: 'fast',
+    priority: 90,
+    notes: 'Go-to quick breakfast when short on time.',
+    maps_query: "McDonald's Seattle-Tacoma International Airport",
+  },
+  {
+    id: 'spot_sea_caphill_hall',
+    airport_iata: 'SEA',
+    name: 'Capitol Hill Food Hall',
+    concourse: 'A',
+    gate_hint: 'Gate A5',
+    meals: ['lunch', 'dinner'],
+    min_minutes: 18,
+    max_minutes: null,
+    pace: 'fast',
+    priority: 88,
+    notes: 'Quick non-breakfast food hall right in Concourse A.',
+    maps_query: 'Capitol Hill Food Hall Seattle-Tacoma International Airport',
+  },
+  {
+    id: 'spot_sea_central_terminal',
+    airport_iata: 'SEA',
+    name: 'Central Terminal (Evergreens / BrewTop / Lucky Louie)',
+    concourse: 'Central',
+    gate_hint: 'Central Terminal',
+    meals: ['lunch', 'dinner', 'drinks'],
+    min_minutes: 22,
+    max_minutes: null,
+    pace: 'medium',
+    priority: 82,
+    notes: 'Tarmac views, food court options, and BrewTop Social upstairs.',
+    maps_query: 'Central Terminal Seattle-Tacoma International Airport',
+  },
+  {
+    id: 'spot_sea_africa_lounge',
+    airport_iata: 'SEA',
+    name: 'Africa Lounge',
+    concourse: 'A',
+    gate_hint: 'Gate A5',
+    meals: ['lunch', 'dinner', 'drinks', 'coffee'],
+    min_minutes: 30,
+    max_minutes: null,
+    pace: 'sitdown',
+    priority: 76,
+    notes: 'Relaxed bar, coffee, and Central African food near Gate A5.',
+    maps_query: 'Africa Lounge Seattle-Tacoma International Airport',
+  },
+];
+
+function applyV11Migration(db: DatabaseSync): void {
+  db.exec(MIGRATION_V11);
+  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM airport_spots').get() as { cnt: number };
+  if (countRow.cnt === 0) {
+    const now = new Date().toISOString();
+    const insert = db.prepare(
+      `INSERT OR IGNORE INTO airport_spots (
+        id, airport_iata, name, concourse, gate_hint, meals_json, min_minutes, max_minutes,
+        pace, priority, notes, maps_query, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const s of DEFAULT_AIRPORT_SPOTS) {
+      insert.run(
+        s.id,
+        s.airport_iata,
+        s.name,
+        s.concourse,
+        s.gate_hint,
+        JSON.stringify(s.meals),
+        s.min_minutes,
+        s.max_minutes,
+        s.pace,
+        s.priority,
+        s.notes,
+        s.maps_query,
+        now,
+        now,
+      );
+    }
+  }
+}
+
 function applyV3Migration(db: DatabaseSync): void {
   db.exec(MIGRATION_V3);
   ensureTaskColumn(db, 'component', 'TEXT');
@@ -379,6 +518,7 @@ export function migrateDatabase(db: DatabaseSync): void {
     applyV8Migration(db);
     applyV9Migration(db);
     applyV10Migration(db);
+    applyV11Migration(db);
     db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(
       String(SCHEMA_VERSION),
     );
@@ -412,6 +552,9 @@ export function migrateDatabase(db: DatabaseSync): void {
   }
   if (currentVersion < 10) {
     applyV10Migration(db);
+  }
+  if (currentVersion < 11) {
+    applyV11Migration(db);
   }
   if (currentVersion < SCHEMA_VERSION) {
     db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(

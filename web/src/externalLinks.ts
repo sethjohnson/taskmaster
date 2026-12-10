@@ -98,6 +98,24 @@ export function toDiscordAppUrl(rawUrl: string): string {
   return rawUrl.trim().replace(/^https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\//i, 'discord://discord.com/');
 }
 
+export function isGoogleMapsUrl(rawUrl: string): boolean {
+  return /^https?:\/\/(?:www\.)?(?:google\.com\/maps|maps\.google\.com)\b/i.test(rawUrl.trim());
+}
+
+export function toGoogleMapsAppUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const query = parsed.searchParams.get('query') ?? parsed.searchParams.get('q');
+    if (query) {
+      return `comgooglemaps://?q=${encodeURIComponent(query)}`;
+    }
+  } catch {
+    // fall through
+  }
+  return trimmed.replace(/^https?:\/\//i, 'comgooglemaps://');
+}
+
 export interface ExternalBrowserOptions {
   target?: ExternalBrowserTarget;
   iosStandalone?: boolean;
@@ -112,6 +130,10 @@ export function toExternalBrowserUrl(rawUrl: string, opts: ExternalBrowserOption
 
   if (isDiscordChannelUrl(trimmed)) {
     return toDiscordAppUrl(trimmed);
+  }
+
+  if (isGoogleMapsUrl(trimmed)) {
+    return toGoogleMapsAppUrl(trimmed);
   }
 
   const target = opts.target ?? getExternalBrowserTarget();

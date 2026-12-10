@@ -410,6 +410,61 @@ export type FlightPace = 'tight' | 'balanced' | 'relaxed';
 export type FlightCongestionLevel = 'low' | 'moderate' | 'heavy' | 'peak';
 export type FlightDepartureOrigin = 'current' | 'home' | 'work' | 'other';
 export type FlightTransportMode = 'transit' | 'dropoff' | 'rideshare' | 'park_and_ride';
+export type AirportMealWindow = 'breakfast' | 'lunch' | 'dinner' | 'coffee' | 'drinks' | 'any';
+export type AirportSpotPace = 'fast' | 'medium' | 'sitdown';
+
+export interface AirportSpotRecord {
+  id: string;
+  airport_iata: string;
+  name: string;
+  concourse: string | null;
+  gate_hint: string | null;
+  meals: AirportMealWindow[];
+  min_minutes: number;
+  max_minutes: number | null;
+  pace: AirportSpotPace;
+  priority: number;
+  notes: string;
+  maps_query: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateAirportSpotInput {
+  id?: string;
+  airport_iata: string;
+  name: string;
+  concourse?: string | null;
+  gate_hint?: string | null;
+  meals?: AirportMealWindow[];
+  min_minutes?: number;
+  max_minutes?: number | null;
+  pace?: AirportSpotPace;
+  priority?: number;
+  notes?: string;
+  maps_query?: string | null;
+}
+
+export interface UpdateAirportSpotInput {
+  airport_iata?: string;
+  name?: string;
+  concourse?: string | null;
+  gate_hint?: string | null;
+  meals?: AirportMealWindow[];
+  min_minutes?: number;
+  max_minutes?: number | null;
+  pace?: AirportSpotPace;
+  priority?: number;
+  notes?: string;
+  maps_query?: string | null;
+}
+
+export interface RecommendedAirportSpot {
+  spot: AirportSpotRecord;
+  reason: string;
+  maps_url: string;
+  fits_time: boolean;
+}
 
 export interface FlightFastTrackProfile {
   precheck?: boolean;
@@ -558,10 +613,27 @@ export interface FlightTimelineMilestone {
   detail: string;
   highlight?: 'primary' | 'danger' | 'muted';
   is_next?: boolean;
+  status?: 'done' | 'next' | 'upcoming';
+  minutes_until?: number | null;
+}
+
+export interface FlightNextAction {
+  key: FlightTimelineMilestone['key'];
+  label: string;
+  time: string;
+  detail: string;
+  minutes_until: number | null;
 }
 
 export interface FlightTimelineComputed {
   milestones: FlightTimelineMilestone[];
+  next_action: FlightNextAction | null;
+  at_airport?: boolean;
+  past_security?: boolean;
+  boarding_in_minutes: number | null;
+  group_boarding_offset_min: number;
+  group_boarding_in_minutes: number | null;
+  gate_close_in_minutes: number | null;
   recommended_arrival_iso: string;
   leave_home_iso: string;
   bag_drop_limit_iso: string | null;

@@ -1,5 +1,7 @@
 import type {
   AirportCheckpointWait,
+  AirportMealWindow,
+  AirportSpotRecord,
   FlightCongestionLevel,
   FlightDepartureOrigin,
   FlightFastTrackProfile,
@@ -10,6 +12,7 @@ import type {
   FlightTimelineMilestone,
   FlightTransportMode,
   FlightWaveSummary,
+  RecommendedAirportSpot,
 } from './types.ts';
 
 export const TRANSPORT_MODE_INFO: Record<
@@ -132,6 +135,72 @@ const US_AIRPORTS = new Set([
   'ORD', 'MDW', 'MSP', 'DTW', 'DFW', 'IAH', 'AUS', 'ATL', 'CLT', 'MIA', 'FLL', 'MCO', 'TPA',
   'JFK', 'LGA', 'EWR', 'BOS', 'PHL', 'DCA', 'IAD', 'BWI', 'HNL', 'OGG', 'ANC', 'BOI', 'GEG',
 ]);
+
+export const AIRPORT_COORDS: Record<string, [number, number]> = {
+  SEA: [47.4502, -122.3088],
+  PAE: [47.9063, -122.2816],
+  PDX: [45.5898, -122.5951],
+  SFO: [37.6213, -122.379],
+  OAK: [37.7126, -122.2197],
+  SJC: [37.3639, -121.9289],
+  LAX: [33.9416, -118.4085],
+  SAN: [32.7338, -117.1933],
+  LAS: [36.084, -115.1537],
+  PHX: [33.4373, -112.0078],
+  DEN: [39.8561, -104.6737],
+  SLC: [40.7899, -111.9791],
+  MSP: [44.8848, -93.2223],
+  ORD: [41.9742, -87.9073],
+  DFW: [32.8998, -97.0403],
+  ATL: [33.6407, -84.4277],
+  JFK: [40.6413, -73.7781],
+  LGA: [40.7769, -73.874],
+  EWR: [40.6895, -74.1745],
+  BOS: [42.3656, -71.0096],
+  DCA: [38.8512, -77.0402],
+  IAD: [38.9531, -77.4565],
+  MIA: [25.7959, -80.287],
+  YVR: [49.1967, -123.1815],
+  CDG: [49.0097, 2.5479],
+  LHR: [51.47, -0.4543],
+  AMS: [52.3105, 4.7683],
+  FRA: [50.0379, 8.5622],
+  HND: [35.5494, 139.7798],
+  NRT: [35.772, 140.3929],
+  KIX: [34.4347, 135.2441],
+  ICN: [37.4602, 126.4407],
+};
+
+export function haversineMiles(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 3958.8;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function distanceToAirportMiles(
+  airportIata: string,
+  lat: number,
+  lon: number,
+): number | null {
+  const coords = AIRPORT_COORDS[airportIata.trim().toUpperCase()];
+  if (!coords) return null;
+  return Math.round(haversineMiles(lat, lon, coords[0], coords[1]) * 10) / 10;
+}
+
+export function isWithinAirportRadius(
+  airportIata: string,
+  lat: number,
+  lon: number,
+  radiusMiles = 1.5,
+): boolean {
+  const dist = distanceToAirportMiles(airportIata, lat, lon);
+  return dist !== null && dist <= radiusMiles;
+}
 
 const EXIT_PASSPORT_AIRPORTS = new Set([
   'CDG', 'ORY', 'AMS', 'FRA', 'MUC', 'ZRH', 'MAD', 'BCN', 'FCO', 'MXP', 'LIS', 'VIE', 'CPH',
@@ -516,6 +585,34 @@ function pickBestLiveCheckpoint(
   };
 }
 
+export function formatCountdownMinutes(mins: number | null | undefined): string {
+  if (mins === null || mins === undefined) return '';
+  if (mins <= 0) return 'now';
+  if (mins < 60) return `in ${mins}m`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m === 0 ? `in ${h}h` : `in ${h}h ${m}m`;
+}
+
+export function estimateBoardingGroupOffsetMin(zone: string | null | undefined): number {
+  if (!zone?.trim()) return 0;
+  const z = zone.trim().toUpperCase();
+  const numMatch = /(?:ZONE|GROUP|BOARDING)?\s*(\d+)/.exec(z);
+  if (numMatch) {
+    const n = Number(numMatch[1]);
+    if (n <= 2) return 0;
+    if (n <= 4) return 5;
+    if (n <= 6) return 10;
+    return 14;
+  }
+  const letterMatch = /(?:GROUP|ZONE)\s*([A-F])\b/.exec(z);
+  if (letterMatch) {
+    const idx = letterMatch[1].charCodeAt(0) - 65; // A=0, B=1, ...
+    return Math.min(15, idx * 4);
+  }
+  return 0;
+}
+
 export function computeFlightTimeline(
   flight: Pick<
     FlightRecord,
@@ -545,6 +642,8 @@ export function computeFlightTimeline(
     wave?: FlightWaveSummary | null;
     liveWaits?: AirportCheckpointWait[];
     nowIso?: string;
+    atAirport?: boolean;
+    pastSecurity?: boolean;
   },
 ): FlightTimelineComputed {
   const { ms: depMs, offsetMinutes } = parseFlightTimestamp(flight.departure_at);
@@ -765,14 +864,71 @@ export function computeFlightTimeline(
     });
   }
 
-  // Mark the next upcoming timed milestone if flight is today/active
-  const nextTimed = milestones.find((m) => m.iso && Date.parse(m.iso) > nowMs);
-  if (nextTimed) {
-    nextTimed.is_next = true;
+  const pastSecurity = Boolean(opts?.pastSecurity);
+  const atAirport = Boolean(opts?.atAirport) || pastSecurity;
+  const boardingDone = boardingMs <= nowMs;
+  const groupOffsetMin = estimateBoardingGroupOffsetMin(flight.boarding_zone);
+  const boardingInMin = boardingMs > nowMs ? Math.round((boardingMs - nowMs) / 60_000) : null;
+  const groupBoardingMs = Math.min(gateClosedMs - 5 * 60_000, boardingMs + groupOffsetMin * 60_000);
+  const groupBoardingInMin =
+    groupBoardingMs > nowMs ? Math.round((groupBoardingMs - nowMs) / 60_000) : null;
+  const gateCloseInMin = gateClosedMs > nowMs ? Math.round((gateClosedMs - nowMs) / 60_000) : null;
+
+  // Enrich boarding milestone detail with group offset when zone is specified
+  const boardingMilestone = milestones.find((m) => m.key === 'boarding');
+  if (boardingMilestone && flight.boarding_zone && groupOffsetMin > 0) {
+    const groupTime = formatTimeInOffset(groupBoardingMs, offsetMinutes);
+    boardingMilestone.detail = `${boardingMilestone.detail} · ${flight.boarding_zone} ~${groupTime}`;
+  }
+
+  // Assign done / next / upcoming statuses and countdown minutes
+  let foundNext = false;
+  let nextAction: FlightTimelineComputed['next_action'] = null;
+  for (const m of milestones) {
+    const minsUntil = m.iso ? Math.round((Date.parse(m.iso) - nowMs) / 60_000) : null;
+    m.minutes_until = minsUntil !== null && minsUntil > 0 && minsUntil <= 18 * 60 ? minsUntil : null;
+
+    let isDone = false;
+    if (m.key === 'leave_home') {
+      isDone = atAirport || (m.iso !== null && Date.parse(m.iso) <= nowMs);
+    } else if (m.key === 'airport_arrival') {
+      isDone = atAirport || (m.iso !== null && Date.parse(m.iso) <= nowMs);
+    } else if (m.key === 'bag_drop_limit') {
+      isDone =
+        (m.iso === null && atAirport) || (m.iso !== null && Date.parse(m.iso) <= nowMs);
+    } else if (m.key === 'security') {
+      isDone = pastSecurity || boardingDone;
+    } else if (m.iso !== null) {
+      isDone = Date.parse(m.iso) <= nowMs;
+    }
+
+    if (isDone) {
+      m.status = 'done';
+    } else if (!foundNext && m.highlight !== 'muted') {
+      foundNext = true;
+      m.status = 'next';
+      m.is_next = true;
+      nextAction = {
+        key: m.key,
+        label: m.label,
+        time: m.time,
+        detail: m.detail,
+        minutes_until: m.minutes_until ?? null,
+      };
+    } else {
+      m.status = 'upcoming';
+    }
   }
 
   return {
     milestones,
+    next_action: nextAction,
+    at_airport: atAirport,
+    past_security: pastSecurity,
+    boarding_in_minutes: boardingInMin,
+    group_boarding_offset_min: groupOffsetMin,
+    group_boarding_in_minutes: groupBoardingInMin,
+    gate_close_in_minutes: gateCloseInMin,
     recommended_arrival_iso: toIsoInOffset(recommendedArrivalMs, offsetMinutes),
     leave_home_iso: toIsoInOffset(leaveHomeMs, offsetMinutes),
     bag_drop_limit_iso: bagDropLimitMs !== null ? toIsoInOffset(bagDropLimitMs, offsetMinutes) : null,
@@ -795,4 +951,76 @@ export function computeFlightTimeline(
     wave,
     live_waits: liveWaits,
   };
+}
+
+export function getMealWindowForIso(iso: string): AirportMealWindow {
+  const { hour, minute } = getLocalWallClockParts(iso);
+  const tod = hour + minute / 60;
+  if (tod >= 4.5 && tod < 10.75) return 'breakfast';
+  if (tod >= 10.75 && tod < 16.0) return 'lunch';
+  if (tod >= 16.0 && tod < 22.0) return 'dinner';
+  return 'coffee';
+}
+
+export function recommendAirportSpots(
+  spots: AirportSpotRecord[],
+  opts: {
+    airportIata: string;
+    gate?: string | null;
+    freeMinutes: number;
+    mealWindow: AirportMealWindow;
+  },
+): RecommendedAirportSpot[] {
+  const iata = opts.airportIata.trim().toUpperCase();
+  const gateConc = opts.gate?.trim().toUpperCase().match(/^([A-Z])/)?.[1] ?? null;
+  const matchingAirport = spots.filter((s) => s.airport_iata.trim().toUpperCase() === iata);
+
+  const scored: Array<{ rec: RecommendedAirportSpot; score: number }> = [];
+  for (const spot of matchingAirport) {
+    const mealMatch =
+      spot.meals.includes('any') ||
+      spot.meals.includes(opts.mealWindow) ||
+      (opts.mealWindow === 'breakfast' && spot.meals.includes('coffee'));
+    if (!mealMatch) continue;
+
+    const fitsMin = opts.freeMinutes >= spot.min_minutes;
+    const fitsMax = spot.max_minutes === null || opts.freeMinutes <= spot.max_minutes;
+    const fitsTime = fitsMin && fitsMax;
+
+    let score = spot.priority;
+    if (fitsTime) score += 100;
+    else if (fitsMin && !fitsMax) score += 20; // Works, just a fast option when you have plenty of time
+    else score -= 40; // Not enough time
+
+    const concUpper = spot.concourse?.trim().toUpperCase() ?? '';
+    if (gateConc && concUpper === gateConc) score += 15;
+    else if (concUpper === 'CENTRAL') score += 5;
+
+    const mealLabel = opts.mealWindow[0].toUpperCase() + opts.mealWindow.slice(1);
+    const reasonParts = [mealLabel];
+    if (fitsTime) {
+      reasonParts.push(`fits ~${opts.freeMinutes}m window`);
+    } else if (!fitsMin) {
+      reasonParts.push(`needs ~${spot.min_minutes}m (tight)`);
+    } else {
+      reasonParts.push(`quick option (≤${spot.max_minutes}m)`);
+    }
+    if (spot.gate_hint) reasonParts.push(spot.gate_hint);
+
+    const query = spot.maps_query?.trim() || `${spot.name} ${iata} Airport`;
+    const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+
+    scored.push({
+      score,
+      rec: {
+        spot,
+        reason: reasonParts.join(' · '),
+        maps_url: mapsUrl,
+        fits_time: fitsTime,
+      },
+    });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map((s) => s.rec);
 }

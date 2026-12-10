@@ -2,11 +2,22 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   computeFlightTimeline,
   DEPARTURE_ORIGIN_INFO,
+  distanceToAirportMiles,
+  formatCountdownMinutes,
   getCarrierDisplayName,
+  getMealWindowForIso,
+  isWithinAirportRadius,
+  parseFlightTimestamp,
+  recommendAirportSpots,
+  toIsoInOffset,
   TRANSPORT_MODE_INFO,
 } from '../../../src/shared/flightTimeline.ts';
 import type {
   AirportCheckpointWait,
+  AirportMealWindow,
+  AirportSpotPace,
+  AirportSpotRecord,
+  CreateAirportSpotInput,
   CreateFlightInput,
   FlightDepartureOrigin,
   FlightFastTrackProfile,
@@ -16,6 +27,7 @@ import type {
   FlightView,
   UpdateFlightInput,
 } from '../../../src/shared/types.ts';
+import { externalLinkProps, useExternalBrowserTarget } from '../externalLinks.ts';
 
 interface FlightsViewProps {
   bearerToken: string;
@@ -143,9 +155,33 @@ function formatDateHeading(iso: string): string {
 export function FlightsView({ bearerToken }: FlightsViewProps) {
   const [flights, setFlights] = useState<FlightView[]>([]);
   const [seaWaits, setSeaWaits] = useState<AirportCheckpointWait[]>([]);
+  const [spots, setSpots] = useState<AirportSpotRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [spotsModalAirport, setSpotsModalAirport] = useState<string | null>(null);
+  const [newSpot, setNewSpot] = useState<{
+    airport_iata: string;
+    name: string;
+    concourse: string;
+    gate_hint: string;
+    meals: AirportMealWindow[];
+    min_minutes: number;
+    max_minutes: string;
+    pace: AirportSpotPace;
+    notes: string;
+  }>({
+    airport_iata: 'SEA',
+    name: '',
+    concourse: '',
+    gate_hint: '',
+    meals: ['lunch', 'dinner'],
+    min_minutes: 20,
+    max_minutes: '',
+    pace: 'medium',
+    notes: '',
+  });
+  const [externalBrowser] = useExternalBrowserTarget();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<FlightFormState>(() => emptyForm());
   const [lookupStatus, setLookupStatus] = useState<string | null>(null);
@@ -153,7 +189,58 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
   const [expandedFastTrack, setExpandedFastTrack] = useState<Record<string, boolean>>({});
   const [otherDrafts, setOtherDrafts] = useState<Record<string, string>>({});
   const [geoStatus, setGeoStatus] = useState<Record<string, string>>({});
+  const [showPastSteps, setShowPastSteps] = useState<Record<string, boolean>>({});
+  const [atAirportMap, setAtAirportMap] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem('tm_flights_at_airport');
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [pastSecurityMap, setPastSecurityMap] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem('tm_flights_past_security');
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [nowIso, setNowIso] = useState(() => new Date().toISOString());
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const spotsDialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowIso(new Date().toISOString()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const setFlightAtAirport = useCallback((flightId: string, value: boolean) => {
+    setAtAirportMap((prev) => {
+      const next = { ...prev, [flightId]: value };
+      try {
+        localStorage.setItem('tm_flights_at_airport', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const setFlightPastSecurity = useCallback((flightId: string, value: boolean) => {
+    setPastSecurityMap((prev) => {
+      const next = { ...prev, [flightId]: value };
+      try {
+        localStorage.setItem('tm_flights_past_security', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    if (value) {
+      setFlightAtAirport(flightId, true);
+    }
+  }, [setFlightAtAirport]);
 
   const authHeaders = useCallback((): Record<string, string> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -172,9 +259,11 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
       const data = (await res.json()) as {
         flights: FlightView[];
         sea_waits: AirportCheckpointWait[];
+        spots?: AirportSpotRecord[];
       };
       setFlights(data.flights ?? []);
       setSeaWaits(data.sea_waits ?? []);
+      if (data.spots) setSpots(data.spots);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -186,12 +275,155 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
     void loadFlights();
   }, [loadFlights]);
 
+  // Silently check GPS proximity to origin airport if geolocation permission is already granted
+  useEffect(() => {
+    if (flights.length === 0 || typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      return;
+    }
+    const checkPos = () => {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          for (const f of flights) {
+            if (isWithinAirportRadius(f.origin_iata, pos.coords.latitude, pos.coords.longitude)) {
+              setFlightAtAirport(f.id, true);
+            }
+          }
+        },
+        () => {
+          // Ignore silent geolocation errors
+        },
+        { enableHighAccuracy: false, timeout: 6000, maximumAge: 120_000 },
+      );
+    };
+    if ('permissions' in navigator && typeof navigator.permissions.query === 'function') {
+      void navigator.permissions
+        .query({ name: 'geolocation' as PermissionName })
+        .then((perm) => {
+          if (perm.state === 'granted') checkPos();
+        })
+        .catch(() => {});
+    }
+  }, [flights, setFlightAtAirport]);
+
+  function checkLocationForAirport(flight: FlightView) {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      setFlightAtAirport(flight.id, !atAirportMap[flight.id]);
+      return;
+    }
+    setGeoStatus((prev) => ({ ...prev, [flight.id]: `Checking distance to ${flight.origin_iata}…` }));
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const dist = distanceToAirportMiles(
+          flight.origin_iata,
+          pos.coords.latitude,
+          pos.coords.longitude,
+        );
+        const arrived = dist !== null && dist <= 1.5;
+        setFlightAtAirport(flight.id, arrived);
+        setGeoStatus((prev) => ({
+          ...prev,
+          [flight.id]: arrived
+            ? `At ${flight.origin_iata} (${dist} mi) — departure steps marked done.`
+            : dist !== null
+              ? `${dist} mi from ${flight.origin_iata} — updating travel time…`
+              : `Location checked.`,
+        }));
+        if (!arrived) {
+          void estimateTravelForFlight(flight, {
+            lat: pos.coords.latitude,
+            lon: pos.coords.longitude,
+          });
+        }
+      },
+      () => {
+        // Fallback: toggle manually if GPS blocked
+        const next = !atAirportMap[flight.id];
+        setFlightAtAirport(flight.id, next);
+        setGeoStatus((prev) => ({
+          ...prev,
+          [flight.id]: next
+            ? `Marked as at ${flight.origin_iata}.`
+            : `Cleared airport arrival status.`,
+        }));
+      },
+      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60_000 },
+    );
+  }
+
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (modalOpen && !dlg.open) dlg.showModal();
     else if (!modalOpen && dlg.open) dlg.close();
   }, [modalOpen]);
+
+  useEffect(() => {
+    const dlg = spotsDialogRef.current;
+    if (!dlg) return;
+    if (spotsModalAirport && !dlg.open) dlg.showModal();
+    else if (!spotsModalAirport && dlg.open) dlg.close();
+  }, [spotsModalAirport]);
+
+  useEffect(() => {
+    const dlg = spotsDialogRef.current;
+    if (!dlg) return;
+    const onClose = () => {
+      dlg.returnValue = '';
+      setSpotsModalAirport(null);
+    };
+    dlg.addEventListener('close', onClose);
+    return () => dlg.removeEventListener('close', onClose);
+  }, []);
+
+  async function handleAddSpot(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newSpot.name.trim()) return;
+    const payload: CreateAirportSpotInput = {
+      airport_iata: (newSpot.airport_iata || spotsModalAirport || 'SEA').trim().toUpperCase(),
+      name: newSpot.name.trim(),
+      concourse: newSpot.concourse.trim() || null,
+      gate_hint: newSpot.gate_hint.trim() || null,
+      meals: newSpot.meals.length > 0 ? newSpot.meals : ['any'],
+      min_minutes: Number(newSpot.min_minutes) || 15,
+      max_minutes: newSpot.max_minutes.trim() ? Number(newSpot.max_minutes) : null,
+      pace: newSpot.pace,
+      priority: 80,
+      notes: newSpot.notes.trim(),
+    };
+    try {
+      const res = await fetch('/api/flights/spots', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const { spot } = (await res.json()) as { spot: AirportSpotRecord };
+      setSpots((prev) => [spot, ...prev]);
+      setNewSpot((prev) => ({
+        ...prev,
+        name: '',
+        concourse: '',
+        gate_hint: '',
+        max_minutes: '',
+        notes: '',
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleDeleteSpot(id: string) {
+    try {
+      const res = await fetch(`/api/flights/spots/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setSpots((prev) => prev.filter((s) => s.id !== id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -501,10 +733,22 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
       ) : (
         <div className="flight-cards-grid">
           {flights.map((flight) => {
-            const tl = flight.timeline;
+            const isPastSecurity = Boolean(pastSecurityMap[flight.id]);
+            const isAtAirport = Boolean(atAirportMap[flight.id]) || isPastSecurity;
+            const tl = computeFlightTimeline(flight, {
+              wave: flight.timeline.wave,
+              liveWaits: flight.timeline.live_waits,
+              nowIso,
+              atAirport: isAtAirport,
+              pastSecurity: isPastSecurity,
+            });
             const carrierDisplay = getCarrierDisplayName(flight.carrier_code, flight.carrier_name);
             const activeFastTrackCount = Object.values(flight.fast_track).filter(Boolean).length;
             const showFt = Boolean(expandedFastTrack[flight.id]);
+            const pastSteps = tl.milestones.filter((m) => m.status === 'done');
+            const activeSteps = tl.milestones.filter((m) => m.status !== 'done');
+            const showPast = Boolean(showPastSteps[flight.id]);
+            const visibleMilestones = showPast ? tl.milestones : activeSteps.length > 0 ? activeSteps : tl.milestones;
 
             return (
               <article key={flight.id} className="flight-card" data-flight-id={flight.id}>
@@ -548,6 +792,31 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                 </header>
 
                 <div className="flight-toggles">
+                  <button
+                    type="button"
+                    className={`chip${isAtAirport ? ' active flight-at-airport-pill' : ''}`}
+                    onClick={() => {
+                      if (isAtAirport) {
+                        setFlightPastSecurity(flight.id, false);
+                        setFlightAtAirport(flight.id, false);
+                      } else {
+                        checkLocationForAirport(flight);
+                      }
+                    }}
+                    title="Check GPS to see if you are at the airport (or tap again to clear)"
+                  >
+                    {isAtAirport ? `✓ At ${flight.origin_iata}` : `At ${flight.origin_iata}?`}
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`chip${isPastSecurity ? ' active flight-at-airport-pill' : ''}`}
+                    onClick={() => setFlightPastSecurity(flight.id, !isPastSecurity)}
+                    title="Mark security done to show time until boarding"
+                  >
+                    {isPastSecurity ? '✓ Past Security' : 'Past Security?'}
+                  </button>
+
                   <button
                     type="button"
                     className={`chip${flight.has_checked_bag ? ' active' : ''}`}
@@ -624,7 +893,8 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                   </div>
                 )}
 
-                <div className="flight-departure-controls">
+                {!isAtAirport && (
+                  <div className="flight-departure-controls">
                   <div className="flight-control-row">
                     <span className="flight-control-label">From</span>
                     <div className="segmented flight-seg-compact" role="group" aria-label="Departure location">
@@ -694,19 +964,65 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                     <div className="flight-geo-status">{geoStatus[flight.id]}</div>
                   )}
                 </div>
+                )}
+
+                {isAtAirport && geoStatus[flight.id] && (
+                  <div className="flight-geo-status">{geoStatus[flight.id]}</div>
+                )}
+
+                {isPastSecurity && tl.boarding_in_minutes !== null && (
+                  <div className="flight-airside-banner">
+                    <strong>
+                      {flight.boarding_zone && tl.group_boarding_offset_min > 0 && tl.group_boarding_in_minutes !== null
+                        ? `${flight.boarding_zone} boards ${formatCountdownMinutes(tl.group_boarding_in_minutes)}`
+                        : `Boarding ${formatCountdownMinutes(tl.boarding_in_minutes)}`}
+                    </strong>
+                    <span>
+                      Boarding starts {tl.milestones.find((m) => m.key === 'boarding')?.time} (
+                      {formatCountdownMinutes(tl.boarding_in_minutes)})
+                      {tl.gate_close_in_minutes !== null
+                        ? ` · Gate closes ${formatCountdownMinutes(tl.gate_close_in_minutes)}`
+                        : ''}
+                    </span>
+                  </div>
+                )}
+
+                {pastSteps.length > 0 && activeSteps.length > 0 && (
+                  <button
+                    type="button"
+                    className="flight-past-toggle"
+                    onClick={() =>
+                      setShowPastSteps((prev) => ({ ...prev, [flight.id]: !showPast }))
+                    }
+                  >
+                    <span>
+                      ✓ {pastSteps.length} completed ({pastSteps.map((s) => s.label).join(', ')})
+                    </span>
+                    <span className="flight-past-action">{showPast ? 'Hide' : 'Show'}</span>
+                  </button>
+                )}
 
                 <ol className="flight-timeline">
-                  {tl.milestones.map((m) => (
+                  {visibleMilestones.map((m) => (
                     <li
                       key={m.key}
-                      className={`flight-step${m.highlight ? ` highlight-${m.highlight}` : ''}${m.is_next ? ' is-next' : ''}`}
+                      className={`flight-step${m.highlight ? ` highlight-${m.highlight}` : ''}${m.is_next ? ' is-next' : ''}${m.status === 'done' ? ' is-done' : ''}`}
                     >
-                      <span className="flight-step-dot" aria-hidden="true" />
+                      <span className="flight-step-dot" aria-hidden="true">
+                        {m.status === 'done' ? '✓' : ''}
+                      </span>
                       <span className="flight-step-label">
                         {m.label}
                         {m.highlight === 'danger' && <span className="flight-cutoff-dot" aria-hidden="true" />}
                       </span>
-                      <span className="flight-step-time">{m.time}</span>
+                      <span className="flight-step-time">
+                        {m.time}
+                        {m.status !== 'done' && m.minutes_until !== null && m.minutes_until !== undefined && (
+                          <span className="flight-step-countdown">
+                            {formatCountdownMinutes(m.minutes_until)}
+                          </span>
+                        )}
+                      </span>
                       <span className="flight-step-detail">{m.detail}</span>
                     </li>
                   ))}
@@ -716,6 +1032,76 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                   <span className="flight-cutoff-dot" aria-hidden="true" />
                   After gate close, boarding is no longer allowed.
                 </div>
+
+                {(() => {
+                  const freeMin =
+                    isPastSecurity && (tl.group_boarding_in_minutes ?? tl.boarding_in_minutes) !== null
+                      ? Math.max(0, (tl.group_boarding_in_minutes ?? tl.boarding_in_minutes ?? 0) - 5)
+                      : tl.boarding_in_minutes !== null && tl.boarding_in_minutes <= 240
+                        ? Math.max(0, tl.boarding_in_minutes - tl.breakdown.security_min - tl.breakdown.walk_min)
+                        : tl.breakdown.buffer_min + tl.breakdown.lounge_min + 15;
+                  const originOffset = parseFlightTimestamp(flight.departure_at).offsetMinutes;
+                  const nowInOriginTz = toIsoInOffset(Date.parse(nowIso), originOffset);
+                  const mealWindow =
+                    tl.boarding_in_minutes !== null && tl.boarding_in_minutes <= 360
+                      ? getMealWindowForIso(nowInOriginTz)
+                      : getMealWindowForIso(tl.boarding_iso);
+                  const recs = recommendAirportSpots(spots, {
+                    airportIata: flight.origin_iata,
+                    gate: flight.gate,
+                    freeMinutes: freeMin,
+                    mealWindow,
+                  });
+                  const mealLabel = mealWindow[0].toUpperCase() + mealWindow.slice(1);
+                  return (
+                    <div className="flight-spots-box">
+                      <div className="flight-spots-head">
+                        <span>
+                          <strong>Food &amp; Hangout</strong> · {mealLabel} · ~{freeMin}m free
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setNewSpot((p) => ({ ...p, airport_iata: flight.origin_iata }));
+                            setSpotsModalAirport(flight.origin_iata);
+                          }}
+                        >
+                          Manage Spots
+                        </button>
+                      </div>
+                      {recs.length === 0 ? (
+                        <div className="flight-spots-empty">
+                          No saved {mealLabel.toLowerCase()} spots for {flight.origin_iata} yet.
+                        </div>
+                      ) : (
+                        <div className="flight-spots-list">
+                          {recs.slice(0, 3).map((rec) => (
+                            <div
+                              key={rec.spot.id}
+                              className={`flight-spot-item${rec.fits_time ? ' fits' : ' tight'}`}
+                            >
+                              <div className="flight-spot-meta">
+                                <div className="flight-spot-name">{rec.spot.name}</div>
+                                <div className="flight-spot-reason">{rec.reason}</div>
+                                {rec.spot.notes && (
+                                  <div className="flight-spot-note">{rec.spot.notes}</div>
+                                )}
+                              </div>
+                              <a
+                                {...externalLinkProps(rec.maps_url, { target: externalBrowser })}
+                                className="btn btn-sm"
+                                style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}
+                              >
+                                Maps ↗
+                              </a>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <footer className="flight-card-foot">
                   <div className="flight-math-summary">
@@ -1037,6 +1423,157 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
             </button>
           </div>
         </form>
+      </dialog>
+
+      <dialog ref={spotsDialogRef} closedby="any" aria-labelledby="spots-modal-title">
+        <div className="dialog-inner">
+          <div className="dialog-header">
+            <h1 id="spots-modal-title" className="dialog-title">
+              Airport Food &amp; Hangout Rules ({spotsModalAirport ?? 'SEA'})
+            </h1>
+            <button type="button" className="btn btn-sm" onClick={() => setSpotsModalAirport(null)}>
+              Close
+            </button>
+          </div>
+
+          <div className="flight-spots-list">
+            {spots
+              .filter(
+                (s) =>
+                  !spotsModalAirport ||
+                  s.airport_iata.toUpperCase() === spotsModalAirport.toUpperCase(),
+              )
+              .map((s) => (
+                <div key={s.id} className="flight-spot-item fits">
+                  <div className="flight-spot-meta">
+                    <div className="flight-spot-name">
+                      {s.name} {s.gate_hint ? `(${s.gate_hint})` : ''}
+                    </div>
+                    <div className="flight-spot-reason">
+                      {s.meals.join(', ')} · {s.min_minutes}m
+                      {s.max_minutes ? `–${s.max_minutes}m` : '+'} · {s.pace}
+                    </div>
+                    {s.notes && <div className="flight-spot-note">{s.notes}</div>}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    onClick={() => void handleDeleteSpot(s.id)}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+          </div>
+
+          <form onSubmit={handleAddSpot} style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+            <div className="section-title">Add Preference Rule</div>
+            <div className="field-grid">
+              <div className="field">
+                <label htmlFor="spot-iata">Airport</label>
+                <input
+                  id="spot-iata"
+                  maxLength={4}
+                  required
+                  value={newSpot.airport_iata}
+                  onChange={(e) =>
+                    setNewSpot((p) => ({ ...p, airport_iata: e.target.value.toUpperCase() }))
+                  }
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="spot-name">Spot Name</label>
+                <input
+                  id="spot-name"
+                  required
+                  placeholder="Floret by Café Flora"
+                  value={newSpot.name}
+                  onChange={(e) => setNewSpot((p) => ({ ...p, name: e.target.value }))}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="spot-conc">Concourse</label>
+                <input
+                  id="spot-conc"
+                  placeholder="A / B / Central"
+                  value={newSpot.concourse}
+                  onChange={(e) => setNewSpot((p) => ({ ...p, concourse: e.target.value }))}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="spot-gate">Location / Gate</label>
+                <input
+                  id="spot-gate"
+                  placeholder="Gate A1"
+                  value={newSpot.gate_hint}
+                  onChange={(e) => setNewSpot((p) => ({ ...p, gate_hint: e.target.value }))}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="spot-min">Min Free Time (min)</label>
+                <input
+                  id="spot-min"
+                  type="number"
+                  min={5}
+                  max={180}
+                  value={newSpot.min_minutes}
+                  onChange={(e) =>
+                    setNewSpot((p) => ({ ...p, min_minutes: Number(e.target.value) || 15 }))
+                  }
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="spot-max">Max Free Time (optional)</label>
+                <input
+                  id="spot-max"
+                  type="number"
+                  min={5}
+                  max={180}
+                  placeholder="e.g. 34 for quick-only"
+                  value={newSpot.max_minutes}
+                  onChange={(e) => setNewSpot((p) => ({ ...p, max_minutes: e.target.value }))}
+                />
+              </div>
+            </div>
+
+            <div className="flight-form-checks">
+              {(['breakfast', 'lunch', 'dinner', 'coffee', 'drinks'] as const).map((m) => {
+                const checked = newSpot.meals.includes(m);
+                return (
+                  <label key={m}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setNewSpot((p) => ({
+                          ...p,
+                          meals: checked ? p.meals.filter((x) => x !== m) : [...p.meals, m],
+                        }))
+                      }
+                    />
+                    {m[0].toUpperCase() + m.slice(1)}
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="field">
+              <label htmlFor="spot-notes">Why / When to pick it</label>
+              <input
+                id="spot-notes"
+                placeholder="e.g. Great when I have time to wait for breakfast"
+                value={newSpot.notes}
+                onChange={(e) => setNewSpot((p) => ({ ...p, notes: e.target.value }))}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="submit" className="btn btn-primary btn-sm">
+                + Save Spot Rule
+              </button>
+            </div>
+          </form>
+        </div>
       </dialog>
     </div>
   );

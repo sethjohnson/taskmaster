@@ -14,6 +14,9 @@ import {
 import {
   TERMINAL_STATUSES,
   type AgentLease,
+  type AirportMealWindow,
+  type AirportSpotPace,
+  type AirportSpotRecord,
   type AreaKind,
   type AreaRecord,
   type CalendarEventDiscrepancy,
@@ -24,6 +27,7 @@ import {
   type ChecklistItemKind,
   type ClaimTaskInput,
   type CompleteTaskInput,
+  type CreateAirportSpotInput,
   type CreateFlightInput,
   type CreateTaskInput,
   type DecisionOption,
@@ -47,6 +51,7 @@ import {
   type TaskView,
   type UnpackPlanDraft,
   type UnpackStepInput,
+  type UpdateAirportSpotInput,
   type UpdateFlightInput,
   type UpdateTaskInput,
   type UpsertCalendarEventInput,
@@ -3323,5 +3328,134 @@ export class TaskStore {
         fetchedAt,
         expiresAt,
       );
+  }
+
+  private mapAirportSpotRow(row: Record<string, unknown>): AirportSpotRecord {
+    let meals: AirportMealWindow[] = ['any'];
+    try {
+      const parsed = JSON.parse(String(row.meals_json ?? '["any"]')) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        meals = parsed.map((m) => String(m) as AirportMealWindow);
+      }
+    } catch {
+      meals = ['any'];
+    }
+    const paceRaw = String(row.pace ?? 'medium');
+    const pace: AirportSpotPace =
+      paceRaw === 'fast' || paceRaw === 'sitdown' ? paceRaw : 'medium';
+    return {
+      id: String(row.id),
+      airport_iata: String(row.airport_iata),
+      name: String(row.name),
+      concourse: row.concourse ? String(row.concourse) : null,
+      gate_hint: row.gate_hint ? String(row.gate_hint) : null,
+      meals,
+      min_minutes: Number(row.min_minutes ?? 20),
+      max_minutes: row.max_minutes !== null && row.max_minutes !== undefined ? Number(row.max_minutes) : null,
+      pace,
+      priority: Number(row.priority ?? 50),
+      notes: String(row.notes ?? ''),
+      maps_query: row.maps_query ? String(row.maps_query) : null,
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  listAirportSpots(airportIata?: string): AirportSpotRecord[] {
+    const iata = airportIata?.trim().toUpperCase();
+    const rows = iata
+      ? (this.db
+          .prepare('SELECT * FROM airport_spots WHERE airport_iata = ? ORDER BY priority DESC, name ASC')
+          .all(iata) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM airport_spots ORDER BY airport_iata ASC, priority DESC, name ASC')
+          .all() as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapAirportSpotRow(r));
+  }
+
+  getAirportSpot(id: string): AirportSpotRecord | null {
+    const row = this.db.prepare('SELECT * FROM airport_spots WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapAirportSpotRow(row) : null;
+  }
+
+  createAirportSpot(input: CreateAirportSpotInput): AirportSpotRecord {
+    const iata = input.airport_iata.trim().toUpperCase();
+    const name = input.name.trim();
+    if (!iata || !name) {
+      throw new StoreError('airport_iata and name are required', 400, 'VALIDATION_ERROR');
+    }
+    const id = input.id?.trim() || `spot_${crypto.randomBytes(5).toString('hex')}`;
+    const now = new Date().toISOString();
+    const meals = input.meals && input.meals.length > 0 ? input.meals : (['any'] as AirportMealWindow[]);
+    this.db
+      .prepare(
+        `INSERT INTO airport_spots (
+          id, airport_iata, name, concourse, gate_hint, meals_json, min_minutes, max_minutes,
+          pace, priority, notes, maps_query, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        iata,
+        name,
+        input.concourse?.trim() || null,
+        input.gate_hint?.trim() || null,
+        JSON.stringify(meals),
+        Math.max(0, Math.round(input.min_minutes ?? 20)),
+        input.max_minutes !== undefined && input.max_minutes !== null
+          ? Math.max(0, Math.round(input.max_minutes))
+          : null,
+        input.pace ?? 'medium',
+        Math.round(input.priority ?? 50),
+        input.notes ?? '',
+        input.maps_query?.trim() || null,
+        now,
+        now,
+      );
+    return this.getAirportSpot(id)!;
+  }
+
+  updateAirportSpot(id: string, patch: UpdateAirportSpotInput): AirportSpotRecord {
+    const existing = this.getAirportSpot(id);
+    if (!existing) throw new NotFoundError(`Airport spot ${id} not found`);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE airport_spots SET
+          airport_iata = ?, name = ?, concourse = ?, gate_hint = ?, meals_json = ?,
+          min_minutes = ?, max_minutes = ?, pace = ?, priority = ?, notes = ?,
+          maps_query = ?, updated_at = ?
+        WHERE id = ?`,
+      )
+      .run(
+        patch.airport_iata !== undefined
+          ? patch.airport_iata.trim().toUpperCase() || existing.airport_iata
+          : existing.airport_iata,
+        patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
+        patch.concourse !== undefined ? patch.concourse?.trim() || null : existing.concourse,
+        patch.gate_hint !== undefined ? patch.gate_hint?.trim() || null : existing.gate_hint,
+        JSON.stringify(patch.meals && patch.meals.length > 0 ? patch.meals : existing.meals),
+        patch.min_minutes !== undefined ? Math.max(0, Math.round(patch.min_minutes)) : existing.min_minutes,
+        patch.max_minutes !== undefined
+          ? patch.max_minutes !== null
+            ? Math.max(0, Math.round(patch.max_minutes))
+            : null
+          : existing.max_minutes,
+        patch.pace ?? existing.pace,
+        patch.priority !== undefined ? Math.round(patch.priority) : existing.priority,
+        patch.notes !== undefined ? patch.notes : existing.notes,
+        patch.maps_query !== undefined ? patch.maps_query?.trim() || null : existing.maps_query,
+        now,
+        id,
+      );
+    return this.getAirportSpot(id)!;
+  }
+
+  deleteAirportSpot(id: string): { deleted: boolean } {
+    const info = this.db.prepare('DELETE FROM airport_spots WHERE id = ?').run(id);
+    if (info.changes === 0) throw new NotFoundError(`Airport spot ${id} not found`);
+    return { deleted: true };
   }
 }

@@ -15,6 +15,7 @@ import {
   TERMINAL_STATUSES,
   type CalendarEventRecord,
   type ChecklistItem,
+  type FlightView,
   type OwnerType,
   type SourceKind,
   type TaskLink,
@@ -113,6 +114,7 @@ export function App() {
   const [showCompletedToday, setShowCompletedToday] = useState(true);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEventRecord[]>([]);
   const [calendarSyncing, setCalendarSyncing] = useState(false);
+  const [flightsSummary, setFlightsSummary] = useState<FlightView[]>([]);
 
   const fetchCalendarEvents = useCallback(async () => {
     try {
@@ -130,6 +132,22 @@ export function App() {
       // Offline or calendar not configured; keep existing cache
     }
   }, [nowIso, snap.bearerToken]);
+
+  useEffect(() => {
+    if (view !== 'today') return;
+    let cancelled = false;
+    const headers: Record<string, string> = {};
+    if (snap.bearerToken) headers.Authorization = `Bearer ${snap.bearerToken}`;
+    void fetch('/api/flights', { headers })
+      .then((res) => (res.ok ? (res.json() as Promise<{ flights?: FlightView[] }>) : null))
+      .then((data) => {
+        if (!cancelled && data?.flights) setFlightsSummary(data.flights);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [view, snap.bearerToken]);
 
   const handleSyncCalendar = useCallback(async () => {
     setCalendarSyncing(true);
@@ -1204,28 +1222,30 @@ export function App() {
           )}
         </header>
 
-        <div className="scope-strip">
-          <div className="segmented" role="group" aria-label="Scope">
-            {(['all', 'life', 'work'] as const).map((s) => (
-              <button
-                key={s}
-                type="button"
-                className={`seg-btn${scope === s ? ' active' : ''}`}
-                onClick={() => setScopeForView(s)}
-              >
-                {s === 'all' ? 'All' : s === 'life' ? 'Life' : 'Work'}
-              </button>
-            ))}
-          </div>
+        {view !== 'flights' && (
+          <div className="scope-strip">
+            <div className="segmented" role="group" aria-label="Scope">
+              {(['all', 'life', 'work'] as const).map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  className={`seg-btn${scope === s ? ' active' : ''}`}
+                  onClick={() => setScopeForView(s)}
+                >
+                  {s === 'all' ? 'All' : s === 'life' ? 'Life' : 'Work'}
+                </button>
+              ))}
+            </div>
 
-          <button
-            type="button"
-            className={`btn btn-sm${activeFilterCount > 0 ? ' btn-primary' : ''}`}
-            onClick={() => setFiltersOpen(true)}
-          >
-            Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
-          </button>
-        </div>
+            <button
+              type="button"
+              className={`btn btn-sm${activeFilterCount > 0 ? ' btn-primary' : ''}`}
+              onClick={() => setFiltersOpen(true)}
+            >
+              Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
+            </button>
+          </div>
+        )}
 
         {activeFilterCount > 0 && (
           <div className="active-filters-scroll">
@@ -1314,10 +1334,12 @@ export function App() {
             <>
               <CalendarStrip
                 events={calendarEvents}
+                flights={flightsSummary}
                 todayKey={todayKey}
                 syncing={calendarSyncing}
                 onSync={() => void handleSyncCalendar()}
                 onOpenEmail={(link) => setEmailLink(link)}
+                onOpenFlight={() => setView('flights')}
               />
               <section>
                 <div className="section-header">

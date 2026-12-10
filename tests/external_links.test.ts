@@ -82,6 +82,20 @@ test('toExternalBrowserUrl opens Discord links in the Discord app on iOS standal
     'discord://discord.com/channels/123/456',
   );
   assert.equal(
+    toExternalBrowserUrl('https://www.google.com/maps/search/?api=1&query=Capitol%20Hill%20Food%20Hall%20SEA', {
+      iosStandalone: true,
+      target: 'chrome',
+    }),
+    'comgooglemaps://?q=Capitol%20Hill%20Food%20Hall%20SEA',
+  );
+  assert.equal(
+    toExternalBrowserUrl('https://www.google.com/maps/search/?api=1&query=Capitol%20Hill%20Food%20Hall%20SEA', {
+      iosStandalone: false,
+      target: 'chrome',
+    }),
+    'https://www.google.com/maps/search/?api=1&query=Capitol%20Hill%20Food%20Hall%20SEA',
+  );
+  assert.equal(
     toExternalBrowserUrl('https://ptb.discord.com/channels/123/456', { iosStandalone: true, target: 'in_app' }),
     'discord://discord.com/channels/123/456',
   );

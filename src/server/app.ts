@@ -59,6 +59,7 @@ import type {
   ChecklistAutoCheck,
   ClaimTaskInput,
   CompleteTaskInput,
+  CreateAirportSpotInput,
   CreateFlightInput,
   CreateTaskInput,
   FoldBackInput,
@@ -71,11 +72,14 @@ import type {
   UnpackDetailLevel,
   UnpackPlanDraft,
   UnpackStepInput,
+  UpdateAirportSpotInput,
+  UpdateFlightInput,
   UpdateTaskInput,
 } from '../shared/types.ts';
 import { authenticateRequest, type AuthConfig } from './auth.ts';
 import type { AlertRouter } from './alerts.ts';
 import { SseHub } from './sse.ts';
+import { appendAuditLog, defaultAuditLogPath } from '../adapters/gmail_intake.ts';
 
 export interface AppOptions {
   store: TaskStore;
@@ -979,8 +983,37 @@ export function createApp(options: AppOptions): {
           Promise.all(records.map((f) => buildFlightView(store, f, options.flightDeps))),
           fetchLiveAirportWaits('SEA', options.flightDeps),
         ]);
-        sendJson(res, 200, { flights, sea_waits: seaWaits });
+        const spots = store.listAirportSpots();
+        sendJson(res, 200, { flights, sea_waits: seaWaits, spots });
         return;
+      }
+
+      if (pathname === '/api/flights/spots' && method === 'GET') {
+        const airport = url.searchParams.get('airport') ?? undefined;
+        sendJson(res, 200, { spots: store.listAirportSpots(airport) });
+        return;
+      }
+
+      if (pathname === '/api/flights/spots' && method === 'POST') {
+        const body = await readJsonBody<CreateAirportSpotInput>(req);
+        const spot = store.createAirportSpot(body);
+        sendJson(res, 201, { spot });
+        return;
+      }
+
+      const spotMatch = /^\/api\/flights\/spots\/([^/]+)$/.exec(pathname);
+      if (spotMatch) {
+        const spotId = decodeURIComponent(spotMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJsonBody<UpdateAirportSpotInput>(req);
+          const spot = store.updateAirportSpot(spotId, body);
+          sendJson(res, 200, { spot });
+          return;
+        }
+        if (method === 'DELETE') {
+          sendJson(res, 200, store.deleteAirportSpot(spotId));
+          return;
+        }
       }
 
       if (pathname === '/api/flights' && method === 'POST') {
