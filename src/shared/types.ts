@@ -404,3 +404,173 @@ export const ACTIVE_OPEN_STATUSES: ReadonlySet<TaskStatus> = new Set([
   'waiting_on_agent',
   'in_review',
 ]);
+
+export type FlightRouteType = 'domestic' | 'international' | 'transborder';
+export type FlightPace = 'tight' | 'balanced' | 'relaxed';
+export type FlightCongestionLevel = 'low' | 'moderate' | 'heavy' | 'peak';
+
+export interface FlightFastTrackProfile {
+  precheck?: boolean;
+  global_entry?: boolean;
+  clear?: boolean;
+  priority?: boolean;
+}
+
+export interface FlightRecord {
+  id: string;
+  flight_number: string;
+  carrier_code: string;
+  carrier_name: string;
+  origin_iata: string;
+  origin_city: string;
+  dest_iata: string;
+  dest_city: string;
+  route_type: FlightRouteType;
+  departure_at: string;
+  arrival_at: string | null;
+  terminal: string | null;
+  gate: string | null;
+  bag_drop_area: string | null;
+  boarding_zone: string | null;
+  seat: string | null;
+  cabin: string | null;
+  confirmation_code: string | null;
+  e_ticket: string | null;
+  has_checked_bag: boolean;
+  fast_track: FlightFastTrackProfile;
+  pace: FlightPace;
+  lounge_minutes: number;
+  transit_minutes: number;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateFlightInput {
+  id?: string;
+  flight_number: string;
+  carrier_code?: string;
+  carrier_name?: string;
+  origin_iata: string;
+  origin_city?: string;
+  dest_iata: string;
+  dest_city?: string;
+  route_type?: FlightRouteType;
+  departure_at: string;
+  arrival_at?: string | null;
+  terminal?: string | null;
+  gate?: string | null;
+  bag_drop_area?: string | null;
+  boarding_zone?: string | null;
+  seat?: string | null;
+  cabin?: string | null;
+  confirmation_code?: string | null;
+  e_ticket?: string | null;
+  has_checked_bag?: boolean;
+  fast_track?: FlightFastTrackProfile;
+  pace?: FlightPace;
+  lounge_minutes?: number;
+  transit_minutes?: number;
+  notes?: string;
+}
+
+export interface UpdateFlightInput {
+  flight_number?: string;
+  carrier_code?: string;
+  carrier_name?: string;
+  origin_iata?: string;
+  origin_city?: string;
+  dest_iata?: string;
+  dest_city?: string;
+  route_type?: FlightRouteType;
+  departure_at?: string;
+  arrival_at?: string | null;
+  terminal?: string | null;
+  gate?: string | null;
+  bag_drop_area?: string | null;
+  boarding_zone?: string | null;
+  seat?: string | null;
+  cabin?: string | null;
+  confirmation_code?: string | null;
+  e_ticket?: string | null;
+  has_checked_bag?: boolean;
+  fast_track?: FlightFastTrackProfile;
+  pace?: FlightPace;
+  lounge_minutes?: number;
+  transit_minutes?: number;
+  notes?: string;
+}
+
+export interface AirportCheckpointWait {
+  checkpoint: string;
+  is_open: boolean;
+  wait_minutes: number | null;
+  general: boolean;
+  precheck: boolean;
+  clear: boolean;
+  spot_saver: boolean;
+  premium: boolean;
+  updated_at: string | null;
+}
+
+export interface FlightWaveSummary {
+  airport_iata: string;
+  window_start: string;
+  window_end: string;
+  provider: 'aerodatabox' | 'airlabs' | 'heuristic';
+  departing_flights: number;
+  estimated_seats: number;
+  widebody_flights: number;
+  international_flights: number;
+  congestion_level: FlightCongestionLevel;
+  congestion_score: number;
+  bag_drop_extra_min: number;
+  security_extra_min: number;
+  reason: string;
+  fetched_at: string;
+  cached: boolean;
+}
+
+export interface FlightTimelineMilestone {
+  key:
+    | 'leave_home'
+    | 'airport_arrival'
+    | 'bag_drop_limit'
+    | 'security'
+    | 'boarding'
+    | 'gate_closed'
+    | 'departure'
+    | 'arrival';
+  label: string;
+  time: string;
+  iso: string | null;
+  detail: string;
+  highlight?: 'primary' | 'danger' | 'muted';
+  is_next?: boolean;
+}
+
+export interface FlightTimelineComputed {
+  milestones: FlightTimelineMilestone[];
+  recommended_arrival_iso: string;
+  leave_home_iso: string;
+  bag_drop_limit_iso: string | null;
+  boarding_iso: string;
+  gate_closed_iso: string;
+  lead_time_minutes: number;
+  breakdown: {
+    bag_drop_min: number;
+    security_min: number;
+    passport_min: number;
+    walk_min: number;
+    buffer_min: number;
+    lounge_min: number;
+    live_tsa_used: boolean;
+    recommended_checkpoint: string | null;
+  };
+  wave: FlightWaveSummary;
+  live_waits: AirportCheckpointWait[];
+}
+
+export interface FlightView extends FlightRecord {
+  timeline: FlightTimelineComputed;
+}

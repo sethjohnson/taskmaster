@@ -24,9 +24,15 @@ import {
   type ChecklistItemKind,
   type ClaimTaskInput,
   type CompleteTaskInput,
+  type CreateFlightInput,
   type CreateTaskInput,
   type DecisionOption,
   type ExtPushQueueItem,
+  type FlightFastTrackProfile,
+  type FlightPace,
+  type FlightRecord,
+  type FlightRouteType,
+  type FlightWaveSummary,
   type FoldBackInput,
   type HandoffInput,
   type ListFilter,
@@ -39,6 +45,7 @@ import {
   type TaskView,
   type UnpackPlanDraft,
   type UnpackStepInput,
+  type UpdateFlightInput,
   type UpdateTaskInput,
   type UpsertCalendarEventInput,
 } from '../shared/types.ts';
@@ -3034,5 +3041,263 @@ export class TaskStore {
       );
 
     return this.getCalendarEvent(id)!;
+  }
+
+  private mapFlightRow(row: Record<string, unknown>): FlightRecord {
+    let fastTrack: FlightFastTrackProfile = {};
+    try {
+      const parsed = JSON.parse(String(row.fast_track_json ?? '{}')) as FlightFastTrackProfile;
+      fastTrack = {
+        precheck: Boolean(parsed.precheck),
+        global_entry: Boolean(parsed.global_entry),
+        clear: Boolean(parsed.clear),
+        priority: Boolean(parsed.priority),
+      };
+    } catch {
+      fastTrack = { precheck: false, global_entry: false, clear: false, priority: false };
+    }
+    const routeRaw = String(row.route_type ?? 'domestic');
+    const route_type: FlightRouteType =
+      routeRaw === 'international' || routeRaw === 'transborder' ? routeRaw : 'domestic';
+    const paceRaw = String(row.pace ?? 'balanced');
+    const pace: FlightPace = paceRaw === 'tight' || paceRaw === 'relaxed' ? paceRaw : 'balanced';
+
+    return {
+      id: String(row.id),
+      flight_number: String(row.flight_number),
+      carrier_code: String(row.carrier_code),
+      carrier_name: String(row.carrier_name ?? ''),
+      origin_iata: String(row.origin_iata),
+      origin_city: String(row.origin_city ?? ''),
+      dest_iata: String(row.dest_iata),
+      dest_city: String(row.dest_city ?? ''),
+      route_type,
+      departure_at: String(row.departure_at),
+      arrival_at: row.arrival_at ? String(row.arrival_at) : null,
+      terminal: row.terminal ? String(row.terminal) : null,
+      gate: row.gate ? String(row.gate) : null,
+      bag_drop_area: row.bag_drop_area ? String(row.bag_drop_area) : null,
+      boarding_zone: row.boarding_zone ? String(row.boarding_zone) : null,
+      seat: row.seat ? String(row.seat) : null,
+      cabin: row.cabin ? String(row.cabin) : null,
+      confirmation_code: row.confirmation_code ? String(row.confirmation_code) : null,
+      e_ticket: row.e_ticket ? String(row.e_ticket) : null,
+      has_checked_bag: Boolean(row.has_checked_bag),
+      fast_track: fastTrack,
+      pace,
+      lounge_minutes: Number(row.lounge_minutes ?? 0),
+      transit_minutes: Number(row.transit_minutes ?? 30),
+      notes: String(row.notes ?? ''),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  listFlights(options?: { includePast?: boolean; now?: string }): FlightRecord[] {
+    const includePast = options?.includePast ?? true;
+    const rows = includePast
+      ? (this.db
+          .prepare('SELECT * FROM flights ORDER BY departure_at ASC, flight_number ASC')
+          .all() as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM flights WHERE departure_at >= ? ORDER BY departure_at ASC, flight_number ASC')
+          .all(options?.now ?? new Date(Date.now() - 6 * 3600_000).toISOString()) as Array<
+          Record<string, unknown>
+        >);
+    return rows.map((r) => this.mapFlightRow(r));
+  }
+
+  getFlight(id: string): FlightRecord | null {
+    const row = this.db.prepare('SELECT * FROM flights WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapFlightRow(row) : null;
+  }
+
+  createFlight(input: CreateFlightInput): FlightRecord {
+    const flightNumber = input.flight_number.trim().toUpperCase().replace(/\s+/g, '');
+    const originIata = input.origin_iata.trim().toUpperCase();
+    const destIata = input.dest_iata.trim().toUpperCase();
+    const departureAt = input.departure_at.trim();
+    if (!flightNumber || !originIata || !destIata || !departureAt) {
+      throw new StoreError(
+        'flight_number, origin_iata, dest_iata, and departure_at are required',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const carrierMatch = /^([A-Z0-9]{2})/.exec(flightNumber);
+    const carrierCode = (input.carrier_code?.trim().toUpperCase() || carrierMatch?.[1] || 'XX').slice(0, 3);
+    const now = new Date().toISOString();
+    const id = input.id?.trim() || `fl_${crypto.randomBytes(6).toString('hex')}`;
+    const fastTrack: FlightFastTrackProfile = {
+      precheck: Boolean(input.fast_track?.precheck),
+      global_entry: Boolean(input.fast_track?.global_entry),
+      clear: Boolean(input.fast_track?.clear),
+      priority: Boolean(input.fast_track?.priority),
+    };
+
+    this.db
+      .prepare(
+        `INSERT INTO flights (
+          id, flight_number, carrier_code, carrier_name, origin_iata, origin_city,
+          dest_iata, dest_city, route_type, departure_at, arrival_at, terminal, gate,
+          bag_drop_area, boarding_zone, seat, cabin, confirmation_code, e_ticket,
+          has_checked_bag, fast_track_json, pace, lounge_minutes, transit_minutes,
+          notes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        flightNumber,
+        carrierCode,
+        input.carrier_name?.trim() ?? '',
+        originIata,
+        input.origin_city?.trim() ?? '',
+        destIata,
+        input.dest_city?.trim() ?? '',
+        input.route_type ?? 'domestic',
+        departureAt,
+        input.arrival_at?.trim() || null,
+        input.terminal?.trim() || null,
+        input.gate?.trim() || null,
+        input.bag_drop_area?.trim() || null,
+        input.boarding_zone?.trim() || null,
+        input.seat?.trim() || null,
+        input.cabin?.trim() || null,
+        input.confirmation_code?.trim() || null,
+        input.e_ticket?.trim() || null,
+        input.has_checked_bag ? 1 : 0,
+        JSON.stringify(fastTrack),
+        input.pace ?? 'balanced',
+        Math.max(0, Math.round(input.lounge_minutes ?? 0)),
+        Math.max(0, Math.round(input.transit_minutes ?? 30)),
+        input.notes ?? '',
+        now,
+        now,
+      );
+
+    return this.getFlight(id)!;
+  }
+
+  updateFlight(id: string, patch: UpdateFlightInput): FlightRecord {
+    const existing = this.getFlight(id);
+    if (!existing) {
+      throw new NotFoundError(`Flight ${id} not found`);
+    }
+    const nextFlightNum =
+      patch.flight_number !== undefined
+        ? patch.flight_number.trim().toUpperCase().replace(/\s+/g, '') || existing.flight_number
+        : existing.flight_number;
+    const carrierMatch = /^([A-Z0-9]{2})/.exec(nextFlightNum);
+    const nextCarrierCode =
+      patch.carrier_code !== undefined
+        ? patch.carrier_code.trim().toUpperCase() || carrierMatch?.[1] || existing.carrier_code
+        : patch.flight_number !== undefined
+          ? carrierMatch?.[1] || existing.carrier_code
+          : existing.carrier_code;
+    const nextFastTrack: FlightFastTrackProfile =
+      patch.fast_track !== undefined
+        ? {
+            precheck: Boolean(patch.fast_track.precheck),
+            global_entry: Boolean(patch.fast_track.global_entry),
+            clear: Boolean(patch.fast_track.clear),
+            priority: Boolean(patch.fast_track.priority),
+          }
+        : existing.fast_track;
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `UPDATE flights SET
+          flight_number = ?, carrier_code = ?, carrier_name = ?, origin_iata = ?, origin_city = ?,
+          dest_iata = ?, dest_city = ?, route_type = ?, departure_at = ?, arrival_at = ?,
+          terminal = ?, gate = ?, bag_drop_area = ?, boarding_zone = ?, seat = ?, cabin = ?,
+          confirmation_code = ?, e_ticket = ?, has_checked_bag = ?, fast_track_json = ?,
+          pace = ?, lounge_minutes = ?, transit_minutes = ?, notes = ?, updated_at = ?
+        WHERE id = ?`,
+      )
+      .run(
+        nextFlightNum,
+        nextCarrierCode,
+        patch.carrier_name !== undefined ? patch.carrier_name.trim() : existing.carrier_name,
+        patch.origin_iata !== undefined
+          ? patch.origin_iata.trim().toUpperCase() || existing.origin_iata
+          : existing.origin_iata,
+        patch.origin_city !== undefined ? patch.origin_city.trim() : existing.origin_city,
+        patch.dest_iata !== undefined
+          ? patch.dest_iata.trim().toUpperCase() || existing.dest_iata
+          : existing.dest_iata,
+        patch.dest_city !== undefined ? patch.dest_city.trim() : existing.dest_city,
+        patch.route_type ?? existing.route_type,
+        patch.departure_at !== undefined ? patch.departure_at.trim() || existing.departure_at : existing.departure_at,
+        patch.arrival_at !== undefined ? patch.arrival_at?.trim() || null : existing.arrival_at,
+        patch.terminal !== undefined ? patch.terminal?.trim() || null : existing.terminal,
+        patch.gate !== undefined ? patch.gate?.trim() || null : existing.gate,
+        patch.bag_drop_area !== undefined ? patch.bag_drop_area?.trim() || null : existing.bag_drop_area,
+        patch.boarding_zone !== undefined ? patch.boarding_zone?.trim() || null : existing.boarding_zone,
+        patch.seat !== undefined ? patch.seat?.trim() || null : existing.seat,
+        patch.cabin !== undefined ? patch.cabin?.trim() || null : existing.cabin,
+        patch.confirmation_code !== undefined ? patch.confirmation_code?.trim() || null : existing.confirmation_code,
+        patch.e_ticket !== undefined ? patch.e_ticket?.trim() || null : existing.e_ticket,
+        (patch.has_checked_bag !== undefined ? patch.has_checked_bag : existing.has_checked_bag) ? 1 : 0,
+        JSON.stringify(nextFastTrack),
+        patch.pace ?? existing.pace,
+        patch.lounge_minutes !== undefined ? Math.max(0, Math.round(patch.lounge_minutes)) : existing.lounge_minutes,
+        patch.transit_minutes !== undefined ? Math.max(0, Math.round(patch.transit_minutes)) : existing.transit_minutes,
+        patch.notes !== undefined ? patch.notes : existing.notes,
+        now,
+        id,
+      );
+
+    return this.getFlight(id)!;
+  }
+
+  deleteFlight(id: string): { deleted: boolean } {
+    const info = this.db.prepare('DELETE FROM flights WHERE id = ?').run(id);
+    if (info.changes === 0) {
+      throw new NotFoundError(`Flight ${id} not found`);
+    }
+    return { deleted: true };
+  }
+
+  getFlightWaveCache(cacheKey: string, nowIso: string = new Date().toISOString()): FlightWaveSummary | null {
+    const row = this.db
+      .prepare('SELECT payload_json, expires_at FROM flight_wave_cache WHERE cache_key = ?')
+      .get(cacheKey) as { payload_json: string; expires_at: string } | undefined;
+    if (!row || row.expires_at <= nowIso) return null;
+    try {
+      const parsed = JSON.parse(row.payload_json) as FlightWaveSummary;
+      return { ...parsed, cached: true };
+    } catch {
+      return null;
+    }
+  }
+
+  setFlightWaveCache(cacheKey: string, summary: FlightWaveSummary, ttlSeconds: number): void {
+    const nowMs = Date.now();
+    const fetchedAt = summary.fetched_at || new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlSeconds * 1000).toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO flight_wave_cache (
+          cache_key, airport_iata, window_start, window_end, provider, payload_json, fetched_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(cache_key) DO UPDATE SET
+          provider = excluded.provider,
+          payload_json = excluded.payload_json,
+          fetched_at = excluded.fetched_at,
+          expires_at = excluded.expires_at`,
+      )
+      .run(
+        cacheKey,
+        summary.airport_iata,
+        summary.window_start,
+        summary.window_end,
+        summary.provider,
+        JSON.stringify({ ...summary, cached: false }),
+        fetchedAt,
+        expiresAt,
+      );
   }
 }

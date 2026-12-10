@@ -27,6 +27,7 @@ import { CommandPalette, type PaletteAction } from './components/CommandPalette.
 import { DiscordModal } from './components/DiscordModal.tsx';
 import { EmailReaderModal } from './components/EmailReaderModal.tsx';
 import { FiltersModal, type ScopeFilter } from './components/FiltersModal.tsx';
+import { FlightsView } from './components/FlightsView.tsx';
 import { MoreModal } from './components/MoreModal.tsx';
 import { ParentCloseModal } from './components/ParentCloseModal.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
@@ -40,7 +41,7 @@ import { useSurfaceInboxInViews, useSurfaceReviewInViews } from './inboxSurface.
 import { SyncEngine, type EngineSnapshot } from './sync/engine.ts';
 
 type PrimaryViewKey = 'inbox' | 'today' | 'ready' | 'waiting' | 'errands' | 'projects';
-type ViewKey = PrimaryViewKey | 'closed';
+type ViewKey = PrimaryViewKey | 'flights' | 'closed';
 
 const SIDEBAR_NAV: Array<{ key: PrimaryViewKey; label: string; chord: string }> = [
   { key: 'inbox', label: 'Inbox', chord: 'G I' },
@@ -977,8 +978,12 @@ export function App() {
     (ownerFilter !== 'all' ? 1 : 0) +
     (sourceFilter !== 'all' ? 1 : 0);
 
-  const viewTitle = SIDEBAR_NAV.find((n) => n.key === view)?.label ?? 'Closed Tasks';
-  const viewCount = view === 'projects' ? projects.length : visibleTasks.length;
+  const viewTitle =
+    view === 'flights'
+      ? 'Flights'
+      : SIDEBAR_NAV.find((n) => n.key === view)?.label ?? 'Closed Tasks';
+  const viewCount =
+    view === 'flights' ? null : view === 'projects' ? projects.length : visibleTasks.length;
 
   const lifeAreasSidebar = snap.areas.filter(
     (a) => a.kind === 'life' && ((openCountsByArea[a.key] ?? 0) > 0 || areaFilter === a.key),
@@ -1039,6 +1044,17 @@ export function App() {
               <span className="nav-count">{counts[item.key]}</span>
             </button>
           ))}
+          <button
+            type="button"
+            className={`nav-btn${view === 'flights' ? ' active' : ''}`}
+            onClick={() => {
+              setView('flights');
+              setAreaFilter(null);
+              setComponentFilter(null);
+            }}
+          >
+            <span>Flights</span>
+          </button>
           <button
             type="button"
             className={`nav-btn${view === 'closed' ? ' active' : ''}`}
@@ -1154,7 +1170,8 @@ export function App() {
           ) : (
             <>
               <h1 className="topbar-title">
-                {viewTitle} <span className="title-count">{viewCount}</span>
+                {viewTitle}{' '}
+                {viewCount !== null && <span className="title-count">{viewCount}</span>}
               </h1>
               <div className="topbar-actions">
                 <input
@@ -1490,6 +1507,8 @@ export function App() {
                 <div className="empty-state">No active errands or lists.</div>
               )}
             </>
+          ) : view === 'flights' ? (
+            <FlightsView bearerToken={snap.bearerToken} />
           ) : view === 'projects' ? (
             projects.length > 0 ? (
               projects.map(({ parent, children, doneCount }) => {
@@ -1666,7 +1685,11 @@ export function App() {
         <button
           type="button"
           className={`mobile-nav-btn${
-            view === 'ready' || view === 'waiting' || view === 'projects' || view === 'closed'
+            view === 'ready' ||
+            view === 'waiting' ||
+            view === 'projects' ||
+            view === 'flights' ||
+            view === 'closed'
               ? ' active'
               : ''
           }`}

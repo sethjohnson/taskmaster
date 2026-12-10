@@ -27,6 +27,12 @@ import {
   syncGitHubRepos,
   type GhRunner,
 } from '../adapters/github.ts';
+import {
+  buildFlightView,
+  fetchLiveAirportWaits,
+  lookupFlightSchedule,
+  type FlightDataDeps,
+} from '../adapters/flights.ts';
 import { fetchGmailPreview, type GmailReaderDeps } from '../adapters/gmail.ts';
 import { importChecklistMarkdown } from '../adapters/importer.ts';
 import type { MonarchReaderDeps } from '../adapters/monarch.ts';
@@ -52,6 +58,7 @@ import type {
   ChecklistAutoCheck,
   ClaimTaskInput,
   CompleteTaskInput,
+  CreateFlightInput,
   CreateTaskInput,
   FoldBackInput,
   HandoffInput,
@@ -85,6 +92,7 @@ export interface AppOptions {
   unpackDrafter?: UnpackDrafterFn;
   calendarClient?: CalendarClientDeps;
   calendarIds?: string[];
+  flightDeps?: FlightDataDeps;
 }
 
 function tryServeStatic(
@@ -960,6 +968,71 @@ export function createApp(options: AppOptions): {
         });
         sendJson(res, 200, { event });
         return;
+      }
+
+      // Flights routes
+      if (pathname === '/api/flights' && method === 'GET') {
+        const includePast = url.searchParams.get('include_past') !== '0';
+        const records = store.listFlights({ includePast });
+        const [flights, seaWaits] = await Promise.all([
+          Promise.all(records.map((f) => buildFlightView(store, f, options.flightDeps))),
+          fetchLiveAirportWaits('SEA', options.flightDeps),
+        ]);
+        sendJson(res, 200, { flights, sea_waits: seaWaits });
+        return;
+      }
+
+      if (pathname === '/api/flights' && method === 'POST') {
+        const body = await readJsonBody<CreateFlightInput>(req);
+        const created = store.createFlight(body);
+        const flight = await buildFlightView(store, created, options.flightDeps);
+        sendJson(res, 201, { flight });
+        return;
+      }
+
+      if (pathname === '/api/flights/lookup' && method === 'GET') {
+        const num = url.searchParams.get('number') ?? '';
+        const date = url.searchParams.get('date') ?? '';
+        if (!num.trim()) {
+          sendJson(res, 400, { error: 'number query param is required', code: 'VALIDATION_ERROR' });
+          return;
+        }
+        const result = await lookupFlightSchedule(num, date, options.flightDeps);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === '/api/flights/waits' && method === 'GET') {
+        const airport = (url.searchParams.get('airport') ?? 'SEA').trim().toUpperCase();
+        const waits = await fetchLiveAirportWaits(airport, options.flightDeps);
+        sendJson(res, 200, { airport, waits });
+        return;
+      }
+
+      const flightMatch = /^\/api\/flights\/([^/]+)$/.exec(pathname);
+      if (flightMatch) {
+        const flightId = decodeURIComponent(flightMatch[1]);
+        if (method === 'GET') {
+          const found = store.getFlight(flightId);
+          if (!found) {
+            sendJson(res, 404, { error: `Flight ${flightId} not found`, code: 'NOT_FOUND' });
+            return;
+          }
+          const flight = await buildFlightView(store, found, options.flightDeps);
+          sendJson(res, 200, { flight });
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody<UpdateFlightInput>(req);
+          const updated = store.updateFlight(flightId, body);
+          const flight = await buildFlightView(store, updated, options.flightDeps);
+          sendJson(res, 200, { flight });
+          return;
+        }
+        if (method === 'DELETE') {
+          sendJson(res, 200, store.deleteFlight(flightId));
+          return;
+        }
       }
 
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}`, code: 'NOT_FOUND' });

@@ -9,7 +9,7 @@ interface MoreModalProps {
   lastSeq: number;
   outboxCount: number;
   extPush: ExtPushSummary;
-  onSelectView: (view: 'ready' | 'waiting' | 'projects' | 'closed') => void;
+  onSelectView: (view: 'ready' | 'waiting' | 'projects' | 'flights' | 'closed') => void;
   onOpenTemplates: () => void;
   onOpenSettings: () => void;
   onOpenPalette: () => void;
@@ -116,6 +116,16 @@ export function MoreModal({
           >
             <span>Projects</span>
             <span className="nav-count">{projectsCount}</span>
+          </button>
+          <button
+            type="button"
+            className="nav-btn"
+            onClick={() => {
+              onSelectView('flights');
+              onClose();
+            }}
+          >
+            <span>Flights</span>
           </button>
           <button
             type="button"

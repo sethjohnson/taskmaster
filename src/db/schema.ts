@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getConfiguredAreas } from '../server/config.ts';
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 const MIGRATION_V1 = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -262,6 +262,57 @@ function applyV8Migration(db: DatabaseSync): void {
   db.exec(MIGRATION_V8);
 }
 
+const MIGRATION_V9 = `
+CREATE TABLE IF NOT EXISTS flights (
+  id TEXT PRIMARY KEY,
+  flight_number TEXT NOT NULL,
+  carrier_code TEXT NOT NULL,
+  carrier_name TEXT NOT NULL DEFAULT '',
+  origin_iata TEXT NOT NULL,
+  origin_city TEXT NOT NULL DEFAULT '',
+  dest_iata TEXT NOT NULL,
+  dest_city TEXT NOT NULL DEFAULT '',
+  route_type TEXT NOT NULL DEFAULT 'domestic',
+  departure_at TEXT NOT NULL,
+  arrival_at TEXT,
+  terminal TEXT,
+  gate TEXT,
+  bag_drop_area TEXT,
+  boarding_zone TEXT,
+  seat TEXT,
+  cabin TEXT,
+  confirmation_code TEXT,
+  e_ticket TEXT,
+  has_checked_bag INTEGER NOT NULL DEFAULT 0,
+  fast_track_json TEXT NOT NULL DEFAULT '{}',
+  pace TEXT NOT NULL DEFAULT 'balanced',
+  lounge_minutes INTEGER NOT NULL DEFAULT 0,
+  transit_minutes INTEGER NOT NULL DEFAULT 30,
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_flights_departure ON flights(departure_at);
+
+CREATE TABLE IF NOT EXISTS flight_wave_cache (
+  cache_key TEXT PRIMARY KEY,
+  airport_iata TEXT NOT NULL,
+  window_start TEXT NOT NULL,
+  window_end TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_flight_wave_expires ON flight_wave_cache(expires_at);
+`;
+
+function applyV9Migration(db: DatabaseSync): void {
+  db.exec(MIGRATION_V9);
+}
+
 function applyV3Migration(db: DatabaseSync): void {
   db.exec(MIGRATION_V3);
   ensureTaskColumn(db, 'component', 'TEXT');
@@ -313,6 +364,7 @@ export function migrateDatabase(db: DatabaseSync): void {
     applyV6Migration(db);
     applyV7Migration(db);
     applyV8Migration(db);
+    applyV9Migration(db);
     db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(
       String(SCHEMA_VERSION),
     );
@@ -340,6 +392,9 @@ export function migrateDatabase(db: DatabaseSync): void {
   }
   if (currentVersion < 8) {
     applyV8Migration(db);
+  }
+  if (currentVersion < 9) {
+    applyV9Migration(db);
   }
   if (currentVersion < SCHEMA_VERSION) {
     db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(
