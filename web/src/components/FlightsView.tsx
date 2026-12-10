@@ -749,6 +749,11 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
             const activeSteps = tl.milestones.filter((m) => m.status !== 'done');
             const showPast = Boolean(showPastSteps[flight.id]);
             const visibleMilestones = showPast ? tl.milestones : activeSteps.length > 0 ? activeSteps : tl.milestones;
+            const isBoardingClosed =
+              tl.milestones.find((m) => m.key === 'gate_closed')?.status === 'done' ||
+              tl.milestones.find((m) => m.key === 'departure')?.status === 'done';
+            const isBoardingStarted =
+              tl.milestones.find((m) => m.key === 'boarding')?.status === 'done';
 
             return (
               <article key={flight.id} className="flight-card" data-flight-id={flight.id}>
@@ -764,9 +769,11 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                         {formatDateHeading(flight.departure_at)} · Departs {tl.milestones.find((m) => m.key === 'departure')?.time}
                       </div>
                     </div>
-                    <span className={`congestion-badge level-${tl.wave.congestion_level}`}>
-                      {tl.wave.congestion_level.toUpperCase()} ({tl.wave.congestion_score})
-                    </span>
+                    {!isBoardingClosed && (
+                      <span className={`congestion-badge level-${tl.wave.congestion_level}`}>
+                        {tl.wave.congestion_level.toUpperCase()} ({tl.wave.congestion_score})
+                      </span>
+                    )}
                   </div>
 
                   <div className="flight-route-hero">
@@ -783,15 +790,18 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                     </div>
                   </div>
 
-                  <div className="flight-wave-note">
-                    {tl.wave.reason}
-                    {tl.breakdown.live_tsa_used && tl.breakdown.recommended_checkpoint
-                      ? ` · Using live ${tl.breakdown.recommended_checkpoint}`
-                      : ''}
-                  </div>
+                  {(!isBoardingClosed || showPast) && (
+                    <div className="flight-wave-note">
+                      {tl.wave.reason}
+                      {tl.breakdown.live_tsa_used && tl.breakdown.recommended_checkpoint
+                        ? ` · Using live ${tl.breakdown.recommended_checkpoint}`
+                        : ''}
+                    </div>
+                  )}
                 </header>
 
-                <div className="flight-toggles">
+                {!isBoardingClosed && (
+                  <div className="flight-toggles">
                   <button
                     type="button"
                     className={`chip${isAtAirport ? ' active flight-at-airport-pill' : ''}`}
@@ -861,8 +871,9 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                     Fast-Track{activeFastTrackCount > 0 ? ` (${activeFastTrackCount})` : ''}
                   </button>
                 </div>
+                )}
 
-                {showFt && (
+                {!isBoardingClosed && showFt && (
                   <div className="flight-fasttrack-bar">
                     {(
                       [
@@ -893,7 +904,7 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                   </div>
                 )}
 
-                {!isAtAirport && (
+                {!isAtAirport && !isBoardingClosed && (
                   <div className="flight-departure-controls">
                   <div className="flight-control-row">
                     <span className="flight-control-label">From</span>
@@ -996,7 +1007,7 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                     }
                   >
                     <span>
-                      ✓ {pastSteps.length} completed ({pastSteps.map((s) => s.label).join(', ')})
+                      ✓ {pastSteps.length} earlier {pastSteps.length === 1 ? 'step' : 'steps'}
                     </span>
                     <span className="flight-past-action">{showPast ? 'Hide' : 'Show'}</span>
                   </button>
@@ -1028,12 +1039,14 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                   ))}
                 </ol>
 
-                <div className="flight-cutoff-legend">
-                  <span className="flight-cutoff-dot" aria-hidden="true" />
-                  After gate close, boarding is no longer allowed.
-                </div>
+                {!isBoardingClosed && (
+                  <div className="flight-cutoff-legend">
+                    <span className="flight-cutoff-dot" aria-hidden="true" />
+                    After gate close, boarding is no longer allowed.
+                  </div>
+                )}
 
-                {(() => {
+                {!isBoardingStarted && !isBoardingClosed && (() => {
                   const freeMin =
                     isPastSecurity && (tl.group_boarding_in_minutes ?? tl.boarding_in_minutes) !== null
                       ? Math.max(0, (tl.group_boarding_in_minutes ?? tl.boarding_in_minutes ?? 0) - 5)
@@ -1105,14 +1118,16 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
 
                 <footer className="flight-card-foot">
                   <div className="flight-math-summary">
-                    <span>
-                      Arrive <strong>T-{tl.lead_time_minutes}m</strong>:
-                      {tl.breakdown.bag_drop_min > 0 ? ` Bag ${tl.breakdown.bag_drop_min}m +` : ''} Security{' '}
-                      {tl.breakdown.security_min}m
-                      {tl.breakdown.passport_min > 0 ? ` + Passport ${tl.breakdown.passport_min}m` : ''} + Walk{' '}
-                      {tl.breakdown.walk_min}m + Buffer {tl.breakdown.buffer_min}m
-                      {tl.breakdown.lounge_min > 0 ? ` + Lounge ${tl.breakdown.lounge_min}m` : ''}
-                    </span>
+                    {(!isBoardingClosed || showPast) && (
+                      <span>
+                        Arrive <strong>T-{tl.lead_time_minutes}m</strong>:
+                        {tl.breakdown.bag_drop_min > 0 ? ` Bag ${tl.breakdown.bag_drop_min}m +` : ''} Security{' '}
+                        {tl.breakdown.security_min}m
+                        {tl.breakdown.passport_min > 0 ? ` + Passport ${tl.breakdown.passport_min}m` : ''} + Walk{' '}
+                        {tl.breakdown.walk_min}m + Buffer {tl.breakdown.buffer_min}m
+                        {tl.breakdown.lounge_min > 0 ? ` + Lounge ${tl.breakdown.lounge_min}m` : ''}
+                      </span>
+                    )}
                     {(flight.confirmation_code || flight.e_ticket) && (
                       <span className="flight-codes">
                         {flight.confirmation_code ? `PNR: ${flight.confirmation_code}` : ''}

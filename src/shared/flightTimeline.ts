@@ -895,7 +895,8 @@ export function computeFlightTimeline(
       isDone = atAirport || (m.iso !== null && Date.parse(m.iso) <= nowMs);
     } else if (m.key === 'bag_drop_limit') {
       isDone =
-        (m.iso === null && atAirport) || (m.iso !== null && Date.parse(m.iso) <= nowMs);
+        (m.iso === null && (atAirport || boardingDone)) ||
+        (m.iso !== null && Date.parse(m.iso) <= nowMs);
     } else if (m.key === 'security') {
       isDone = pastSecurity || boardingDone;
     } else if (m.iso !== null) {
