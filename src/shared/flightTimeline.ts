@@ -1,14 +1,36 @@
 import type {
   AirportCheckpointWait,
   FlightCongestionLevel,
+  FlightDepartureOrigin,
   FlightFastTrackProfile,
   FlightPace,
   FlightRecord,
   FlightRouteType,
   FlightTimelineComputed,
   FlightTimelineMilestone,
+  FlightTransportMode,
   FlightWaveSummary,
 } from './types.ts';
+
+export const TRANSPORT_MODE_INFO: Record<
+  FlightTransportMode,
+  { label: string; shortLabel: string; overheadMin: number; overheadNote: string }
+> = {
+  transit: { label: 'Transit', shortLabel: 'Transit', overheadMin: 12, overheadNote: 'wait & walk' },
+  dropoff: { label: 'Friend / Family', shortLabel: 'Ride', overheadMin: 3, overheadNote: 'curb drop-off' },
+  rideshare: { label: 'Uber / Lyft', shortLabel: 'Uber/Lyft', overheadMin: 10, overheadNote: 'pickup & curb' },
+  park_and_ride: { label: 'Park & Ride', shortLabel: 'Park+Ride', overheadMin: 22, overheadNote: 'park & shuttle' },
+};
+
+export const DEPARTURE_ORIGIN_INFO: Record<
+  FlightDepartureOrigin,
+  { label: string; shortLabel: string; leaveLabel: string }
+> = {
+  current: { label: 'Current location', shortLabel: 'Current', leaveLabel: 'Leave current location' },
+  home: { label: 'Home', shortLabel: 'Home', leaveLabel: 'Leave home' },
+  work: { label: 'Work', shortLabel: 'Work', leaveLabel: 'Leave work' },
+  other: { label: 'Other location', shortLabel: 'Other', leaveLabel: 'Leave location' },
+};
 
 export interface CarrierCutoffRule {
   name: string;
@@ -389,10 +411,65 @@ export function computeHeuristicWave(originIata: string, departureAt: string): F
   });
 }
 
+const SEA_CHECKPOINT_DROPOFFS: Record<
+  string,
+  { carryOnCurb: string; checkedBagCurb: string; areaNote: string }
+> = {
+  '1': {
+    carryOnCurb: 'Arrivals Drive (lower) · Doors 4–6',
+    checkedBagCurb: 'Departures Drive (upper) · Doors 1–5, then down to Baggage Claim',
+    areaNote: 'Baggage Claim level, south end',
+  },
+  '2': {
+    carryOnCurb: 'Departures Drive (upper) · South end',
+    checkedBagCurb: 'Departures Drive (upper) · South end',
+    areaNote: 'Ticketing level, near A & S gates',
+  },
+  '3': {
+    carryOnCurb: 'Departures Drive (upper) · South-central',
+    checkedBagCurb: 'Departures Drive (upper) · South-central',
+    areaNote: 'Ticketing level, near A & S gates',
+  },
+  '4': {
+    carryOnCurb: 'Departures Drive (upper) · Central',
+    checkedBagCurb: 'Departures Drive (upper) · Central',
+    areaNote: 'Ticketing level, near B & C gates',
+  },
+  '5': {
+    carryOnCurb: 'Departures Drive (upper) · North-central',
+    checkedBagCurb: 'Departures Drive (upper) · North-central',
+    areaNote: 'Ticketing level, near C, D & N gates',
+  },
+  '6': {
+    carryOnCurb: 'Departures Drive (upper) · North end',
+    checkedBagCurb: 'Departures Drive (upper) · North end',
+    areaNote: 'Ticketing level, near C, D & N gates',
+  },
+};
+
+export function getCheckpointDropoffHint(
+  airportIata: string,
+  checkpoint: string | null,
+  opts: { hasCheckedBag: boolean; transportMode: FlightTransportMode },
+): string | null {
+  const iata = airportIata.trim().toUpperCase();
+  if (iata !== 'SEA' || !checkpoint) return null;
+  const key = checkpoint.trim().replace(/^checkpoint\s+/i, '').split(/\s+/)[0];
+  const info = SEA_CHECKPOINT_DROPOFFS[key];
+  if (!info) return null;
+  if (opts.transportMode === 'transit') {
+    return `Link Skybridge → Checkpoint ${key} (${info.areaNote})`;
+  }
+  if (opts.transportMode === 'park_and_ride') {
+    return `Shuttle drop-off → Checkpoint ${key} (${info.areaNote})`;
+  }
+  return opts.hasCheckedBag ? info.checkedBagCurb : info.carryOnCurb;
+}
+
 function pickBestLiveCheckpoint(
   liveWaits: AirportCheckpointWait[],
   fastTrack: FlightFastTrackProfile,
-): { waitMinutes: number; label: string } | null {
+): { waitMinutes: number; checkpoint: string; label: string } | null {
   const openWithData = liveWaits.filter((c) => c.is_open && typeof c.wait_minutes === 'number');
   if (openWithData.length === 0) return null;
 
@@ -434,6 +511,7 @@ function pickBestLiveCheckpoint(
 
   return {
     waitMinutes,
+    checkpoint: best.checkpoint,
     label: `Checkpoint ${best.checkpoint} (${laneTag})`,
   };
 }
@@ -458,7 +536,11 @@ export function computeFlightTimeline(
     | 'pace'
     | 'lounge_minutes'
     | 'transit_minutes'
-  >,
+  > & {
+    departure_from?: FlightDepartureOrigin;
+    departure_from_label?: string | null;
+    transport_mode?: FlightTransportMode;
+  },
   opts?: {
     wave?: FlightWaveSummary | null;
     liveWaits?: AirportCheckpointWait[];
@@ -488,7 +570,16 @@ export function computeFlightTimeline(
     }
   }
 
-  // 2. Security wait time (use live checkpoint data if departure is within 6 hours)
+  // 2. Security wait time (blend live checkpoint wait with wave estimate when >90m out, full live within 90m)
+  const baseSec = flight.route_type === 'international' ? 22 : 17;
+  let waveSecEst = baseSec + wave.security_extra_min;
+  const hasPre = Boolean(fastTrack.precheck || fastTrack.global_entry);
+  const hasClear = Boolean(fastTrack.clear);
+  if (hasPre && hasClear) waveSecEst = Math.max(5, Math.round(waveSecEst * 0.35));
+  else if (hasPre) waveSecEst = Math.max(6, Math.round(waveSecEst * 0.48));
+  else if (hasClear) waveSecEst = Math.max(7, Math.round(waveSecEst * 0.6));
+  else if (fastTrack.priority) waveSecEst = Math.max(8, Math.round(waveSecEst * 0.72));
+
   const hoursUntilDep = (depMs - nowMs) / 3_600_000;
   const useLiveWindow = liveWaits.length > 0 && hoursUntilDep >= -1 && hoursUntilDep <= 6;
   const bestLive = useLiveWindow ? pickBestLiveCheckpoint(liveWaits, fastTrack) : null;
@@ -496,20 +587,24 @@ export function computeFlightTimeline(
   let securityMin: number;
   let liveTsaUsed = false;
   let recommendedCheckpoint: string | null = null;
+  let recommendedCheckpointId: string | null = null;
   if (bestLive) {
-    securityMin = bestLive.waitMinutes;
     liveTsaUsed = true;
     recommendedCheckpoint = bestLive.label;
+    recommendedCheckpointId = bestLive.checkpoint;
+    if (hoursUntilDep <= 1.75) {
+      securityMin = bestLive.waitMinutes;
+    } else {
+      // Smoothly ramp from 30% live / 70% wave at T-6h to 100% live at T-1.75h
+      const t = Math.min(1, Math.max(0, (6 - hoursUntilDep) / 4.25));
+      const liveWeight = 0.3 + 0.7 * t;
+      securityMin = Math.max(
+        bestLive.waitMinutes,
+        Math.round(liveWeight * bestLive.waitMinutes + (1 - liveWeight) * waveSecEst),
+      );
+    }
   } else {
-    const baseSec = flight.route_type === 'international' ? 22 : 17;
-    let est = baseSec + wave.security_extra_min;
-    const hasPre = Boolean(fastTrack.precheck || fastTrack.global_entry);
-    const hasClear = Boolean(fastTrack.clear);
-    if (hasPre && hasClear) est = Math.max(5, Math.round(est * 0.35));
-    else if (hasPre) est = Math.max(6, Math.round(est * 0.48));
-    else if (hasClear) est = Math.max(7, Math.round(est * 0.6));
-    else if (fastTrack.priority) est = Math.max(8, Math.round(est * 0.72));
-    securityMin = est;
+    securityMin = waveSecEst;
   }
 
   // 3. Outbound passport control (non-US international departures)
@@ -541,8 +636,20 @@ export function computeFlightTimeline(
 
   const recommendedArrivalMs = Math.min(arriveForSecurityMs, arriveForBagMs);
   const transitMin = Math.max(0, Math.round(flight.transit_minutes ?? 30));
-  const leaveHomeMs = recommendedArrivalMs - transitMin * 60_000;
+  const transportMode: FlightTransportMode = flight.transport_mode ?? 'rideshare';
+  const modeInfo = TRANSPORT_MODE_INFO[transportMode] ?? TRANSPORT_MODE_INFO.rideshare;
+  const transportOverheadMin = modeInfo.overheadMin;
+  const leaveHomeMs = recommendedArrivalMs - (transitMin + transportOverheadMin) * 60_000;
   const leadTimeMinutes = Math.max(30, Math.round((depMs - recommendedArrivalMs) / 60_000));
+
+  const departureFrom: FlightDepartureOrigin = flight.departure_from ?? 'home';
+  const originInfo = DEPARTURE_ORIGIN_INFO[departureFrom] ?? DEPARTURE_ORIGIN_INFO.home;
+  const customOriginLabel = flight.departure_from_label?.trim();
+  const leaveLabel =
+    departureFrom === 'other' && customOriginLabel
+      ? `Leave ${customOriginLabel}`
+      : originInfo.leaveLabel;
+  const leaveDetail = `${modeInfo.shortLabel} · ${transitMin}m + ${transportOverheadMin}m ${modeInfo.overheadNote}`;
 
   const gatePlace = [
     flight.terminal ? `Terminal ${flight.terminal}` : null,
@@ -573,20 +680,27 @@ export function computeFlightTimeline(
   if (passportMin > 0) securityDetailParts.push(`+${passportMin}m passport`);
   securityDetailParts.push(`+${walkMin}m walk`);
 
+  const recommendedDropoff = getCheckpointDropoffHint(flight.origin_iata, recommendedCheckpointId, {
+    hasCheckedBag: flight.has_checked_bag,
+    transportMode,
+  });
+
   const milestones: FlightTimelineMilestone[] = [
     {
       key: 'leave_home',
-      label: 'Leave home',
+      label: leaveLabel,
       time: formatTimeInOffset(leaveHomeMs, offsetMinutes),
       iso: toIsoInOffset(leaveHomeMs, offsetMinutes),
-      detail: `${transitMin}m transit to ${originUpper}`,
+      detail: leaveDetail,
     },
     {
       key: 'airport_arrival',
       label: 'Airport arrival',
       time: formatTimeInOffset(recommendedArrivalMs, offsetMinutes),
       iso: toIsoInOffset(recommendedArrivalMs, offsetMinutes),
-      detail: `Recommended (T-${leadTimeMinutes}m)`,
+      detail: recommendedDropoff
+        ? `T-${leadTimeMinutes}m · ${recommendedDropoff}`
+        : `Recommended (T-${leadTimeMinutes}m)`,
     },
     ...(bagDropLimitMs !== null
       ? [
@@ -672,8 +786,11 @@ export function computeFlightTimeline(
       walk_min: walkMin,
       buffer_min: bufferMin,
       lounge_min: loungeMin,
+      transit_min: transitMin,
+      transport_overhead_min: transportOverheadMin,
       live_tsa_used: liveTsaUsed,
       recommended_checkpoint: recommendedCheckpoint,
+      recommended_dropoff: recommendedDropoff,
     },
     wave,
     live_waits: liveWaits,

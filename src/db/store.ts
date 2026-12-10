@@ -28,10 +28,12 @@ import {
   type CreateTaskInput,
   type DecisionOption,
   type ExtPushQueueItem,
+  type FlightDepartureOrigin,
   type FlightFastTrackProfile,
   type FlightPace,
   type FlightRecord,
   type FlightRouteType,
+  type FlightTransportMode,
   type FlightWaveSummary,
   type FoldBackInput,
   type HandoffInput,
@@ -3061,6 +3063,14 @@ export class TaskStore {
       routeRaw === 'international' || routeRaw === 'transborder' ? routeRaw : 'domestic';
     const paceRaw = String(row.pace ?? 'balanced');
     const pace: FlightPace = paceRaw === 'tight' || paceRaw === 'relaxed' ? paceRaw : 'balanced';
+    const originRaw = String(row.departure_from ?? 'home');
+    const departure_from: FlightDepartureOrigin =
+      originRaw === 'current' || originRaw === 'work' || originRaw === 'other' ? originRaw : 'home';
+    const modeRaw = String(row.transport_mode ?? 'rideshare');
+    const transport_mode: FlightTransportMode =
+      modeRaw === 'transit' || modeRaw === 'dropoff' || modeRaw === 'park_and_ride'
+        ? modeRaw
+        : 'rideshare';
 
     return {
       id: String(row.id),
@@ -3087,6 +3097,9 @@ export class TaskStore {
       pace,
       lounge_minutes: Number(row.lounge_minutes ?? 0),
       transit_minutes: Number(row.transit_minutes ?? 30),
+      departure_from,
+      departure_from_label: row.departure_from_label ? String(row.departure_from_label) : null,
+      transport_mode,
       notes: String(row.notes ?? ''),
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
@@ -3144,8 +3157,9 @@ export class TaskStore {
           dest_iata, dest_city, route_type, departure_at, arrival_at, terminal, gate,
           bag_drop_area, boarding_zone, seat, cabin, confirmation_code, e_ticket,
           has_checked_bag, fast_track_json, pace, lounge_minutes, transit_minutes,
+          departure_from, departure_from_label, transport_mode,
           notes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -3172,6 +3186,9 @@ export class TaskStore {
         input.pace ?? 'balanced',
         Math.max(0, Math.round(input.lounge_minutes ?? 0)),
         Math.max(0, Math.round(input.transit_minutes ?? 30)),
+        input.departure_from ?? 'home',
+        input.departure_from_label?.trim() || null,
+        input.transport_mode ?? 'rideshare',
         input.notes ?? '',
         now,
         now,
@@ -3214,7 +3231,9 @@ export class TaskStore {
           dest_iata = ?, dest_city = ?, route_type = ?, departure_at = ?, arrival_at = ?,
           terminal = ?, gate = ?, bag_drop_area = ?, boarding_zone = ?, seat = ?, cabin = ?,
           confirmation_code = ?, e_ticket = ?, has_checked_bag = ?, fast_track_json = ?,
-          pace = ?, lounge_minutes = ?, transit_minutes = ?, notes = ?, updated_at = ?
+          pace = ?, lounge_minutes = ?, transit_minutes = ?,
+          departure_from = ?, departure_from_label = ?, transport_mode = ?,
+          notes = ?, updated_at = ?
         WHERE id = ?`,
       )
       .run(
@@ -3245,6 +3264,11 @@ export class TaskStore {
         patch.pace ?? existing.pace,
         patch.lounge_minutes !== undefined ? Math.max(0, Math.round(patch.lounge_minutes)) : existing.lounge_minutes,
         patch.transit_minutes !== undefined ? Math.max(0, Math.round(patch.transit_minutes)) : existing.transit_minutes,
+        patch.departure_from ?? existing.departure_from,
+        patch.departure_from_label !== undefined
+          ? patch.departure_from_label?.trim() || null
+          : existing.departure_from_label,
+        patch.transport_mode ?? existing.transport_mode,
         patch.notes !== undefined ? patch.notes : existing.notes,
         now,
         id,

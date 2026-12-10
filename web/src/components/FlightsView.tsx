@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   computeFlightTimeline,
+  DEPARTURE_ORIGIN_INFO,
   getCarrierDisplayName,
+  TRANSPORT_MODE_INFO,
 } from '../../../src/shared/flightTimeline.ts';
 import type {
   AirportCheckpointWait,
   CreateFlightInput,
+  FlightDepartureOrigin,
   FlightFastTrackProfile,
   FlightPace,
   FlightRouteType,
+  FlightTransportMode,
   FlightView,
   UpdateFlightInput,
 } from '../../../src/shared/types.ts';
@@ -43,6 +47,9 @@ interface FlightFormState {
   pace: FlightPace;
   lounge_minutes: number;
   transit_minutes: number;
+  departure_from: FlightDepartureOrigin;
+  departure_from_label: string;
+  transport_mode: FlightTransportMode;
   notes: string;
 }
 
@@ -82,6 +89,9 @@ function emptyForm(): FlightFormState {
     pace: 'balanced',
     lounge_minutes: 0,
     transit_minutes: 30,
+    departure_from: 'home',
+    departure_from_label: '',
+    transport_mode: 'rideshare',
     notes: '',
   };
 }
@@ -113,6 +123,9 @@ function flightToForm(f: FlightView): FlightFormState {
     pace: f.pace,
     lounge_minutes: f.lounge_minutes,
     transit_minutes: f.transit_minutes,
+    departure_from: f.departure_from,
+    departure_from_label: f.departure_from_label ?? '',
+    transport_mode: f.transport_mode,
     notes: f.notes,
   };
 }
@@ -138,6 +151,8 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
   const [lookupStatus, setLookupStatus] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [expandedFastTrack, setExpandedFastTrack] = useState<Record<string, boolean>>({});
+  const [otherDrafts, setOtherDrafts] = useState<Record<string, string>>({});
+  const [geoStatus, setGeoStatus] = useState<Record<string, string>>({});
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   const authHeaders = useCallback((): Record<string, string> => {
@@ -285,6 +300,9 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
       pace: form.pace,
       lounge_minutes: Number(form.lounge_minutes) || 0,
       transit_minutes: Number(form.transit_minutes) || 0,
+      departure_from: form.departure_from,
+      departure_from_label: form.departure_from_label.trim() || null,
+      transport_mode: form.transport_mode,
       notes: form.notes,
     };
 
@@ -353,6 +371,89 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  async function estimateTravelForFlight(
+    flight: FlightView,
+    params: { mode?: FlightTransportMode; lat?: number; lon?: number; address?: string },
+  ) {
+    const mode = params.mode ?? flight.transport_mode;
+    const qs = new URLSearchParams({ airport: flight.origin_iata, mode });
+    if (params.lat !== undefined && params.lon !== undefined) {
+      qs.set('lat', String(params.lat));
+      qs.set('lon', String(params.lon));
+    } else if (params.address?.trim()) {
+      qs.set('address', params.address.trim());
+    } else {
+      return;
+    }
+    setGeoStatus((prev) => ({ ...prev, [flight.id]: 'Estimating travel time…' }));
+    try {
+      const headers: Record<string, string> = {};
+      if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
+      const res = await fetch(`/api/flights/travel-time?${qs.toString()}`, { headers });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || `HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as {
+        travel_minutes: number;
+        distance_miles: number;
+        resolved_label?: string;
+      };
+      await patchFlight(flight, {
+        transit_minutes: data.travel_minutes,
+        ...(params.address?.trim()
+          ? { departure_from: 'other', departure_from_label: params.address.trim() }
+          : {}),
+      });
+      setGeoStatus((prev) => ({
+        ...prev,
+        [flight.id]: `Updated: ${data.travel_minutes}m (${data.distance_miles} mi to ${flight.origin_iata})`,
+      }));
+    } catch (err) {
+      setGeoStatus((prev) => ({
+        ...prev,
+        [flight.id]: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }
+
+  function handleSelectDepartureOrigin(flight: FlightView, origin: FlightDepartureOrigin) {
+    if (origin === 'current') {
+      void patchFlight(flight, { departure_from: 'current' });
+      if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {
+        setGeoStatus((prev) => ({ ...prev, [flight.id]: 'Getting current GPS location…' }));
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            void estimateTravelForFlight(flight, {
+              lat: pos.coords.latitude,
+              lon: pos.coords.longitude,
+            });
+          },
+          () => {
+            setGeoStatus((prev) => ({
+              ...prev,
+              [flight.id]: 'Location permission unavailable — adjust minutes in Edit.',
+            }));
+          },
+          { enableHighAccuracy: false, timeout: 8000, maximumAge: 120_000 },
+        );
+      }
+      return;
+    }
+    if (origin === 'other') {
+      setOtherDrafts((prev) => ({
+        ...prev,
+        [flight.id]: prev[flight.id] ?? flight.departure_from_label ?? '',
+      }));
+    }
+    setGeoStatus((prev) => {
+      const next = { ...prev };
+      delete next[flight.id];
+      return next;
+    });
+    void patchFlight(flight, { departure_from: origin });
   }
 
   const openSeaCheckpoints = seaWaits.filter((w) => w.is_open && w.wait_minutes !== null);
@@ -523,6 +624,77 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
                   </div>
                 )}
 
+                <div className="flight-departure-controls">
+                  <div className="flight-control-row">
+                    <span className="flight-control-label">From</span>
+                    <div className="segmented flight-seg-compact" role="group" aria-label="Departure location">
+                      {(['current', 'home', 'work', 'other'] as const).map((orig) => (
+                        <button
+                          key={orig}
+                          type="button"
+                          className={`seg-btn${flight.departure_from === orig ? ' active' : ''}`}
+                          onClick={() => handleSelectDepartureOrigin(flight, orig)}
+                        >
+                          {DEPARTURE_ORIGIN_INFO[orig].shortLabel}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flight-control-row">
+                    <span className="flight-control-label">Via</span>
+                    <div className="segmented flight-seg-compact" role="group" aria-label="Transport mode">
+                      {(['transit', 'dropoff', 'rideshare', 'park_and_ride'] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className={`seg-btn${flight.transport_mode === mode ? ' active' : ''}`}
+                          title={`${TRANSPORT_MODE_INFO[mode].label} (+${TRANSPORT_MODE_INFO[mode].overheadMin}m ${TRANSPORT_MODE_INFO[mode].overheadNote})`}
+                          onClick={() => void patchFlight(flight, { transport_mode: mode })}
+                        >
+                          {TRANSPORT_MODE_INFO[mode].shortLabel}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {flight.departure_from === 'other' && (
+                    <div className="flight-other-row">
+                      <input
+                        className="search-input flight-other-input"
+                        placeholder="City or address (e.g. Bellevue, WA)"
+                        value={otherDrafts[flight.id] ?? flight.departure_from_label ?? ''}
+                        onChange={(e) =>
+                          setOtherDrafts((prev) => ({ ...prev, [flight.id]: e.target.value }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void estimateTravelForFlight(flight, {
+                              address: otherDrafts[flight.id] ?? flight.departure_from_label ?? '',
+                            });
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          void estimateTravelForFlight(flight, {
+                            address: otherDrafts[flight.id] ?? flight.departure_from_label ?? '',
+                          })
+                        }
+                      >
+                        Est. Time
+                      </button>
+                    </div>
+                  )}
+
+                  {geoStatus[flight.id] && (
+                    <div className="flight-geo-status">{geoStatus[flight.id]}</div>
+                  )}
+                </div>
+
                 <ol className="flight-timeline">
                   {tl.milestones.map((m) => (
                     <li
@@ -685,7 +857,48 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
               </select>
             </div>
             <div className="field">
-              <label htmlFor="fl-transit">Transit to Airport (min)</label>
+              <label htmlFor="fl-from">Leaving From</label>
+              <select
+                id="fl-from"
+                value={form.departure_from}
+                onChange={(e) =>
+                  setForm((p) => ({ ...p, departure_from: e.target.value as FlightDepartureOrigin }))
+                }
+              >
+                <option value="current">Current location (GPS)</option>
+                <option value="home">Home</option>
+                <option value="work">Work</option>
+                <option value="other">Other location</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="fl-mode">Getting to Airport</label>
+              <select
+                id="fl-mode"
+                value={form.transport_mode}
+                onChange={(e) =>
+                  setForm((p) => ({ ...p, transport_mode: e.target.value as FlightTransportMode }))
+                }
+              >
+                <option value="transit">Transit (+12m wait &amp; walk)</option>
+                <option value="dropoff">Friend / Family Drop-off (+3m)</option>
+                <option value="rideshare">Uber / Lyft (+10m pickup &amp; curb)</option>
+                <option value="park_and_ride">Drive to Park &amp; Ride (+22m shuttle)</option>
+              </select>
+            </div>
+            {form.departure_from === 'other' && (
+              <div className="field">
+                <label htmlFor="fl-from-label">Other Location Label / Address</label>
+                <input
+                  id="fl-from-label"
+                  placeholder="Bellevue, WA"
+                  value={form.departure_from_label}
+                  onChange={(e) => setForm((p) => ({ ...p, departure_from_label: e.target.value }))}
+                />
+              </div>
+            )}
+            <div className="field">
+              <label htmlFor="fl-transit">Base Drive / Ride Time (min)</label>
               <input
                 id="fl-transit"
                 type="number"

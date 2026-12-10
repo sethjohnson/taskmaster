@@ -408,6 +408,8 @@ export const ACTIVE_OPEN_STATUSES: ReadonlySet<TaskStatus> = new Set([
 export type FlightRouteType = 'domestic' | 'international' | 'transborder';
 export type FlightPace = 'tight' | 'balanced' | 'relaxed';
 export type FlightCongestionLevel = 'low' | 'moderate' | 'heavy' | 'peak';
+export type FlightDepartureOrigin = 'current' | 'home' | 'work' | 'other';
+export type FlightTransportMode = 'transit' | 'dropoff' | 'rideshare' | 'park_and_ride';
 
 export interface FlightFastTrackProfile {
   precheck?: boolean;
@@ -441,6 +443,9 @@ export interface FlightRecord {
   pace: FlightPace;
   lounge_minutes: number;
   transit_minutes: number;
+  departure_from: FlightDepartureOrigin;
+  departure_from_label: string | null;
+  transport_mode: FlightTransportMode;
   notes: string;
   created_at: string;
   updated_at: string;
@@ -471,6 +476,9 @@ export interface CreateFlightInput {
   pace?: FlightPace;
   lounge_minutes?: number;
   transit_minutes?: number;
+  departure_from?: FlightDepartureOrigin;
+  departure_from_label?: string | null;
+  transport_mode?: FlightTransportMode;
   notes?: string;
 }
 
@@ -498,6 +506,9 @@ export interface UpdateFlightInput {
   pace?: FlightPace;
   lounge_minutes?: number;
   transit_minutes?: number;
+  departure_from?: FlightDepartureOrigin;
+  departure_from_label?: string | null;
+  transport_mode?: FlightTransportMode;
   notes?: string;
 }
 
@@ -564,8 +575,11 @@ export interface FlightTimelineComputed {
     walk_min: number;
     buffer_min: number;
     lounge_min: number;
+    transit_min: number;
+    transport_overhead_min: number;
     live_tsa_used: boolean;
     recommended_checkpoint: string | null;
+    recommended_dropoff: string | null;
   };
   wave: FlightWaveSummary;
   live_waits: AirportCheckpointWait[];

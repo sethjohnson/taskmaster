@@ -120,16 +120,27 @@ test('computeFlightTimeline uses live SEA checkpoint wait times when departing w
 
   const generalTl = computeFlightTimeline(flight, {
     liveWaits: waits,
-    nowIso: '2026-12-18T08:00:00-08:00',
+    nowIso: '2026-12-18T09:30:00-08:00',
   });
   assert.equal(generalTl.breakdown.live_tsa_used, true);
   assert.equal(generalTl.breakdown.security_min, 14);
   assert.match(generalTl.breakdown.recommended_checkpoint ?? '', /Checkpoint 1/);
+  assert.match(generalTl.breakdown.recommended_dropoff ?? '', /Arrivals Drive \(lower\).*Doors 4–6/);
+  assert.match(
+    generalTl.milestones.find((m) => m.key === 'airport_arrival')?.detail ?? '',
+    /Arrivals Drive \(lower\)/,
+  );
   assert.equal(generalTl.breakdown.walk_min, 18); // N-gate underground train
+
+  const checkedBagDropoff = computeFlightTimeline(
+    { ...flight, has_checked_bag: true },
+    { liveWaits: waits, nowIso: '2026-12-18T09:30:00-08:00' },
+  );
+  assert.match(checkedBagDropoff.breakdown.recommended_dropoff ?? '', /Departures Drive \(upper\)/);
 
   const precheckTl = computeFlightTimeline(
     { ...flight, fast_track: { precheck: true } },
-    { liveWaits: waits, nowIso: '2026-12-18T08:00:00-08:00' },
+    { liveWaits: waits, nowIso: '2026-12-18T09:30:00-08:00' },
   );
   assert.equal(precheckTl.breakdown.live_tsa_used, true);
   assert.match(precheckTl.breakdown.recommended_checkpoint ?? '', /Checkpoint 4/);
@@ -264,4 +275,51 @@ test('Flights REST API supports create, list, patch, lookup, waits, and delete',
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test('departure origin and transport mode adjust leave label and mode overhead minutes', () => {
+  const base = {
+    carrier_code: 'DL',
+    origin_iata: 'SEA',
+    dest_iata: 'MSP',
+    route_type: 'domestic' as const,
+    departure_at: '2026-12-10T13:45:00-08:00',
+    arrival_at: '2026-12-10T19:11:00-06:00',
+    terminal: 'Main',
+    gate: null,
+    bag_drop_area: null,
+    boarding_zone: null,
+    seat: '33F',
+    cabin: 'Main',
+    has_checked_bag: false,
+    fast_track: {},
+    pace: 'balanced' as const,
+    lounge_minutes: 0,
+    transit_minutes: 30,
+  };
+
+  const dropoff = computeFlightTimeline({ ...base, departure_from: 'home', transport_mode: 'dropoff' });
+  const rideshare = computeFlightTimeline({ ...base, departure_from: 'work', transport_mode: 'rideshare' });
+  const transit = computeFlightTimeline({ ...base, departure_from: 'current', transport_mode: 'transit' });
+  const parkRide = computeFlightTimeline({
+    ...base,
+    departure_from: 'other',
+    departure_from_label: 'Bellevue',
+    transport_mode: 'park_and_ride',
+  });
+
+  assert.equal(dropoff.milestones[0].label, 'Leave home');
+  assert.equal(dropoff.breakdown.transport_overhead_min, 3);
+  assert.equal(rideshare.milestones[0].label, 'Leave work');
+  assert.equal(rideshare.breakdown.transport_overhead_min, 10);
+  assert.equal(transit.milestones[0].label, 'Leave current location');
+  assert.equal(transit.breakdown.transport_overhead_min, 12);
+  assert.equal(parkRide.milestones[0].label, 'Leave Bellevue');
+  assert.equal(parkRide.breakdown.transport_overhead_min, 22);
+
+  // Park+Ride leaves 19 minutes earlier than Friend/Family drop-off
+  const diffMin = Math.round(
+    (Date.parse(dropoff.leave_home_iso) - Date.parse(parkRide.leave_home_iso)) / 60_000,
+  );
+  assert.equal(diffMin, 19);
 });

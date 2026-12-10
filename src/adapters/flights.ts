@@ -7,10 +7,12 @@ import {
   parseFlightTimestamp,
   scoreCongestionFromWave,
   toIsoInOffset,
+  TRANSPORT_MODE_INFO,
 } from '../shared/flightTimeline.ts';
 import type {
   AirportCheckpointWait,
   FlightRecord,
+  FlightTransportMode,
   FlightView,
   FlightWaveSummary,
 } from '../shared/types.ts';
@@ -168,7 +170,7 @@ export async function fetchDepartureWave(
         const data = (await res.json()) as {
           departures?: Array<{
             aircraft?: { model?: string };
-            movement?: { airport?: { countryCode?: string } };
+            arrival?: { airport?: { countryCode?: string } };
           }>;
         };
         const depsList = Array.isArray(data.departures) ? data.departures : [];
@@ -179,7 +181,8 @@ export async function fetchDepartureWave(
           const est = estimateSeatsForAircraft(dep.aircraft?.model);
           seats += est.seats;
           if (est.isWidebody) widebodies += 1;
-          if (dep.movement?.airport?.countryCode && dep.movement.airport.countryCode !== 'US') {
+          const destCountry = dep.arrival?.airport?.countryCode;
+          if (destCountry && destCountry !== 'US') {
             intl += 1;
           }
         }
@@ -388,5 +391,168 @@ export async function lookupFlightSchedule(
     carrier_name: carrierName,
     lookup_available: false,
     provider: 'none',
+  };
+}
+
+const AIRPORT_COORDS: Record<string, [number, number]> = {
+  SEA: [47.4502, -122.3088],
+  PAE: [47.9063, -122.2816],
+  PDX: [45.5898, -122.5951],
+  SFO: [37.6213, -122.379],
+  OAK: [37.7126, -122.2197],
+  SJC: [37.3639, -121.9289],
+  LAX: [33.9416, -118.4085],
+  SAN: [32.7338, -117.1933],
+  LAS: [36.084, -115.1537],
+  PHX: [33.4373, -112.0078],
+  DEN: [39.8561, -104.6737],
+  SLC: [40.7899, -111.9791],
+  MSP: [44.8848, -93.2223],
+  ORD: [41.9742, -87.9073],
+  DFW: [32.8998, -97.0403],
+  ATL: [33.6407, -84.4277],
+  JFK: [40.6413, -73.7781],
+  LGA: [40.7769, -73.874],
+  EWR: [40.6895, -74.1745],
+  BOS: [42.3656, -71.0096],
+  DCA: [38.8512, -77.0402],
+  IAD: [38.9531, -77.4565],
+  MIA: [25.7959, -80.287],
+  YVR: [49.1967, -123.1815],
+  CDG: [49.0097, 2.5479],
+  LHR: [51.47, -0.4543],
+  AMS: [52.3105, 4.7683],
+  FRA: [50.0379, 8.5622],
+  HND: [35.5494, 139.7798],
+  NRT: [35.772, 140.3929],
+  KIX: [34.4347, 135.2441],
+  ICN: [37.4602, 126.4407],
+};
+
+function haversineMiles(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 3958.8;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export interface TravelTimeEstimate {
+  airport_iata: string;
+  mode: FlightTransportMode;
+  travel_minutes: number;
+  overhead_minutes: number;
+  distance_miles: number;
+  source: 'osrm' | 'haversine';
+  resolved_label?: string;
+}
+
+export async function estimateAirportTravelTime(
+  input: {
+    airportIata: string;
+    mode: FlightTransportMode;
+    lat?: number;
+    lon?: number;
+    address?: string;
+  },
+  deps?: FlightDataDeps,
+): Promise<TravelTimeEstimate> {
+  const iata = input.airportIata.trim().toUpperCase();
+  const fetchFn = deps?.fetchFn ?? globalThis.fetch;
+  const modeInfo = TRANSPORT_MODE_INFO[input.mode] ?? TRANSPORT_MODE_INFO.rideshare;
+
+  let destCoords = AIRPORT_COORDS[iata];
+  if (!destCoords) {
+    try {
+      const geoRes = await fetchFn(
+        `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(`${iata} airport`)}`,
+        { headers: { 'User-Agent': 'Taskmaster-Flights/1.0' }, signal: AbortSignal.timeout(5000) },
+      );
+      if (geoRes.ok) {
+        const arr = (await geoRes.json()) as Array<{ lat?: string; lon?: string }>;
+        if (arr[0]?.lat && arr[0]?.lon) {
+          destCoords = [Number(arr[0].lat), Number(arr[0].lon)];
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!destCoords) {
+    throw new Error(`Unknown airport coordinates for ${iata}`);
+  }
+
+  let lat = input.lat;
+  let lon = input.lon;
+  let resolvedLabel: string | undefined;
+
+  if ((lat === undefined || lon === undefined) && input.address?.trim()) {
+    const geoRes = await fetchFn(
+      `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(input.address.trim())}`,
+      { headers: { 'User-Agent': 'Taskmaster-Flights/1.0' }, signal: AbortSignal.timeout(5000) },
+    );
+    if (!geoRes.ok) {
+      throw new Error(`Address lookup failed (HTTP ${geoRes.status})`);
+    }
+    const arr = (await geoRes.json()) as Array<{ lat?: string; lon?: string; display_name?: string }>;
+    if (!arr[0]?.lat || !arr[0]?.lon) {
+      throw new Error(`Could not find location "${input.address.trim()}"`);
+    }
+    lat = Number(arr[0].lat);
+    lon = Number(arr[0].lon);
+    resolvedLabel = arr[0].display_name?.split(',').slice(0, 2).join(',').trim();
+  }
+
+  if (lat === undefined || lon === undefined || !Number.isFinite(lat) || !Number.isFinite(lon)) {
+    throw new Error('Either lat/lon or address is required');
+  }
+
+  const [apLat, apLon] = destCoords;
+  let driveMin: number;
+  let distanceMiles: number;
+  let source: 'osrm' | 'haversine' = 'haversine';
+
+  try {
+    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${lon},${lat};${apLon},${apLat}?overview=false`;
+    const routeRes = await fetchFn(osrmUrl, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (routeRes.ok) {
+      const json = (await routeRes.json()) as {
+        routes?: Array<{ duration?: number; distance?: number }>;
+      };
+      const first = json.routes?.[0];
+      if (first && typeof first.duration === 'number' && typeof first.distance === 'number') {
+        // Add a modest 15% urban traffic cushion to free-flow OSRM driving time
+        driveMin = Math.max(8, Math.round((first.duration / 60) * 1.15));
+        distanceMiles = Math.round((first.distance / 1609.34) * 10) / 10;
+        source = 'osrm';
+      } else {
+        throw new Error('No OSRM route');
+      }
+    } else {
+      throw new Error(`OSRM HTTP ${routeRes.status}`);
+    }
+  } catch {
+    distanceMiles = Math.round(haversineMiles(lat, lon, apLat, apLon) * 10) / 10;
+    driveMin = Math.max(10, Math.round((distanceMiles / 28) * 60));
+    source = 'haversine';
+  }
+
+  const travelMinutes =
+    input.mode === 'transit' ? Math.max(15, Math.round(driveMin * 1.45 + 6)) : driveMin;
+
+  return {
+    airport_iata: iata,
+    mode: input.mode,
+    travel_minutes: travelMinutes,
+    overhead_minutes: modeInfo.overheadMin,
+    distance_miles: distanceMiles,
+    source,
+    resolved_label: resolvedLabel,
   };
 }

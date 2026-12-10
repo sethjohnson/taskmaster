@@ -3483,3 +3483,59 @@ a.calendar-event-title:hover {
     font-size: 0.76rem;
   }
 }
+
+.flight-departure-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: var(--radius);
+  background: var(--surface-inset);
+  border: 1px solid var(--border-subtle);
+}
+
+.flight-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.flight-control-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  min-width: 36px;
+}
+
+.flight-seg-compact {
+  display: inline-flex;
+  flex: 1 1 auto;
+  justify-content: flex-end;
+}
+
+.flight-seg-compact .seg-btn {
+  padding-inline: 0.55rem;
+  font-size: 0.78rem;
+}
+
+.flight-other-row {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.flight-other-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0.35rem 0.55rem;
+  font-size: 0.82rem;
+}
+
+.flight-geo-status {
+  font-size: 0.76rem;
+  color: var(--accent);
+}

@@ -29,6 +29,7 @@ import {
 } from '../adapters/github.ts';
 import {
   buildFlightView,
+  estimateAirportTravelTime,
   fetchLiveAirportWaits,
   lookupFlightSchedule,
   type FlightDataDeps,
@@ -1006,6 +1007,37 @@ export function createApp(options: AppOptions): {
         const airport = (url.searchParams.get('airport') ?? 'SEA').trim().toUpperCase();
         const waits = await fetchLiveAirportWaits(airport, options.flightDeps);
         sendJson(res, 200, { airport, waits });
+        return;
+      }
+
+      if (pathname === '/api/flights/travel-time' && method === 'GET') {
+        const airport = (url.searchParams.get('airport') ?? 'SEA').trim().toUpperCase();
+        const modeRaw = (url.searchParams.get('mode') ?? 'rideshare').trim();
+        const mode =
+          modeRaw === 'transit' || modeRaw === 'dropoff' || modeRaw === 'park_and_ride'
+            ? modeRaw
+            : 'rideshare';
+        const latParam = url.searchParams.get('lat');
+        const lonParam = url.searchParams.get('lon');
+        const address = url.searchParams.get('address') ?? undefined;
+        try {
+          const estimate = await estimateAirportTravelTime(
+            {
+              airportIata: airport,
+              mode,
+              lat: latParam !== null ? Number(latParam) : undefined,
+              lon: lonParam !== null ? Number(lonParam) : undefined,
+              address,
+            },
+            options.flightDeps,
+          );
+          sendJson(res, 200, estimate);
+        } catch (err) {
+          sendJson(res, 400, {
+            error: err instanceof Error ? err.message : String(err),
+            code: 'TRAVEL_TIME_ERROR',
+          });
+        }
         return;
       }
 

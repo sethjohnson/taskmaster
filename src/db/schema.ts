@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getConfiguredAreas } from '../server/config.ts';
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 const MIGRATION_V1 = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -313,6 +313,19 @@ function applyV9Migration(db: DatabaseSync): void {
   db.exec(MIGRATION_V9);
 }
 
+function ensureFlightColumn(db: DatabaseSync, column: string, definition: string): void {
+  const cols = db.prepare('PRAGMA table_info(flights)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE flights ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+function applyV10Migration(db: DatabaseSync): void {
+  ensureFlightColumn(db, 'departure_from', "TEXT NOT NULL DEFAULT 'home'");
+  ensureFlightColumn(db, 'departure_from_label', 'TEXT');
+  ensureFlightColumn(db, 'transport_mode', "TEXT NOT NULL DEFAULT 'rideshare'");
+}
+
 function applyV3Migration(db: DatabaseSync): void {
   db.exec(MIGRATION_V3);
   ensureTaskColumn(db, 'component', 'TEXT');
@@ -365,6 +378,7 @@ export function migrateDatabase(db: DatabaseSync): void {
     applyV7Migration(db);
     applyV8Migration(db);
     applyV9Migration(db);
+    applyV10Migration(db);
     db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(
       String(SCHEMA_VERSION),
     );
@@ -395,6 +409,9 @@ export function migrateDatabase(db: DatabaseSync): void {
   }
   if (currentVersion < 9) {
     applyV9Migration(db);
+  }
+  if (currentVersion < 10) {
+    applyV10Migration(db);
   }
   if (currentVersion < SCHEMA_VERSION) {
     db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(
