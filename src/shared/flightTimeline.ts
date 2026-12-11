@@ -5,6 +5,7 @@ import type {
   FlightCongestionLevel,
   FlightDepartureOrigin,
   FlightFastTrackProfile,
+  FlightLiveArrival,
   FlightPace,
   FlightRecord,
   FlightRouteType,
@@ -585,6 +586,60 @@ function pickBestLiveCheckpoint(
   };
 }
 
+const ARRIVAL_TERMINAL_HINTS: Record<string, Record<string, string>> = {
+  MSP: {
+    DL: 'Terminal 1 · Concourses C/D/F/G',
+    AS: 'Terminal 1 · Concourse E',
+    AA: 'Terminal 1 · Concourse E',
+    UA: 'Terminal 1 · Concourse E',
+    WN: 'Terminal 2 (Humphrey)',
+    SY: 'Terminal 2 (Humphrey)',
+    B6: 'Terminal 2 (Humphrey)',
+  },
+  SEA: {
+    DL: 'Main · Concourses A/B/S',
+    AS: 'Main · Concourses C/D/N',
+    UA: 'Main · Concourse A/B',
+    AA: 'Main · Concourse D',
+    WN: 'Main · Concourse B',
+    AF: 'S Satellite (Intl Arrivals)',
+  },
+  SFO: {
+    DL: 'Terminal 1 (Harvey Milk)',
+    AS: 'Terminal 1 (Harvey Milk)',
+    AA: 'Terminal 1 (Harvey Milk)',
+    UA: 'Terminal 3',
+  },
+  LAX: {
+    DL: 'Terminal 3',
+    AS: 'Terminal 6',
+    UA: 'Terminal 7/8',
+    AA: 'Terminal 4/5',
+  },
+  JFK: {
+    DL: 'Terminal 4',
+    B6: 'Terminal 5',
+    AA: 'Terminal 8',
+    AF: 'Terminal 1',
+  },
+  ORD: {
+    UA: 'Terminal 1',
+    AA: 'Terminal 3',
+    DL: 'Terminal 5',
+    AS: 'Terminal 2',
+  },
+  CDG: {
+    AF: 'Terminal 2E / 2F',
+    DL: 'Terminal 2E',
+  },
+};
+
+export function getArrivalTerminalHint(carrierCode: string, destIata: string): string | null {
+  const airport = ARRIVAL_TERMINAL_HINTS[destIata.trim().toUpperCase()];
+  if (!airport) return null;
+  return airport[carrierCode.trim().toUpperCase()] ?? null;
+}
+
 export function formatCountdownMinutes(mins: number | null | undefined): string {
   if (mins === null || mins === undefined) return '';
   if (mins <= 0) return 'now';
@@ -641,6 +696,7 @@ export function computeFlightTimeline(
   opts?: {
     wave?: FlightWaveSummary | null;
     liveWaits?: AirportCheckpointWait[];
+    liveArrival?: FlightLiveArrival | null;
     nowIso?: string;
     atAirport?: boolean;
     pastSecurity?: boolean;
@@ -853,14 +909,54 @@ export function computeFlightTimeline(
     },
   ];
 
-  if (flight.arrival_at) {
-    const arrParsed = parseFlightTimestamp(flight.arrival_at);
+  const liveArrival = opts?.liveArrival ?? null;
+  const arrivalHint =
+    liveArrival?.concourse_hint ?? getArrivalTerminalHint(flight.carrier_code, flight.dest_iata);
+
+  if (flight.arrival_at || liveArrival?.revised_arrival_at) {
+    const effectiveArrivalIso = liveArrival?.revised_arrival_at ?? flight.arrival_at!;
+    const arrParsed = parseFlightTimestamp(effectiveArrivalIso);
+    const detailParts: string[] = [];
+
+    if (liveArrival?.terminal || liveArrival?.gate) {
+      const place = [
+        liveArrival.terminal ? `Terminal ${liveArrival.terminal}` : null,
+        liveArrival.gate ? `Gate ${liveArrival.gate}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      detailParts.push(place);
+      // If we have terminal but no gate yet, append concourse hint if it adds info
+      if (!liveArrival.gate && arrivalHint && arrivalHint.includes('Concourse')) {
+        const concPart = arrivalHint.split('·').slice(1).join('·').trim();
+        if (concPart) detailParts.push(concPart);
+      }
+    } else if (arrivalHint) {
+      detailParts.push(arrivalHint);
+    } else {
+      detailParts.push(`${flight.dest_iata.toUpperCase()} local time`);
+    }
+
+    if (liveArrival?.baggage_belt) {
+      detailParts.push(`Bag Belt ${liveArrival.baggage_belt}`);
+    }
+
+    if (flight.arrival_at && liveArrival?.revised_arrival_at) {
+      const schedParsed = parseFlightTimestamp(flight.arrival_at);
+      const deltaMin = Math.round((arrParsed.ms - schedParsed.ms) / 60_000);
+      if (deltaMin <= -3) {
+        detailParts.push(`${Math.abs(deltaMin)}m early (sched ${formatTimeInOffset(schedParsed.ms, schedParsed.offsetMinutes)})`);
+      } else if (deltaMin >= 5) {
+        detailParts.push(`${deltaMin}m late (sched ${formatTimeInOffset(schedParsed.ms, schedParsed.offsetMinutes)})`);
+      }
+    }
+
     milestones.push({
       key: 'arrival',
       label: 'Arrival',
       time: formatTimeInOffset(arrParsed.ms, arrParsed.offsetMinutes),
-      iso: flight.arrival_at,
-      detail: `${flight.dest_iata.toUpperCase()} local time`,
+      iso: effectiveArrivalIso,
+      detail: detailParts.join(' · '),
     });
   }
 
@@ -930,6 +1026,7 @@ export function computeFlightTimeline(
     group_boarding_offset_min: groupOffsetMin,
     group_boarding_in_minutes: groupBoardingInMin,
     gate_close_in_minutes: gateCloseInMin,
+    live_arrival: liveArrival,
     recommended_arrival_iso: toIsoInOffset(recommendedArrivalMs, offsetMinutes),
     leave_home_iso: toIsoInOffset(leaveHomeMs, offsetMinutes),
     bag_drop_limit_iso: bagDropLimitMs !== null ? toIsoInOffset(bagDropLimitMs, offsetMinutes) : null,

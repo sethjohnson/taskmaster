@@ -145,6 +145,7 @@ export function CalendarStrip({
             ? computeFlightTimeline(matchedFlight, {
                 wave: matchedFlight.timeline.wave,
                 liveWaits: matchedFlight.timeline.live_waits,
+                liveArrival: matchedFlight.timeline.live_arrival,
                 atAirport: matchedAtAirport,
                 pastSecurity: matchedPastSec,
               })

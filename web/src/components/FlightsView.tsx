@@ -574,6 +574,7 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
     optimistic.timeline = computeFlightTimeline(optimistic, {
       wave: flight.timeline.wave,
       liveWaits: flight.timeline.live_waits,
+      liveArrival: flight.timeline.live_arrival,
     });
     setFlights((prev) => prev.map((f) => (f.id === flight.id ? optimistic : f)));
 
@@ -738,6 +739,7 @@ export function FlightsView({ bearerToken }: FlightsViewProps) {
             const tl = computeFlightTimeline(flight, {
               wave: flight.timeline.wave,
               liveWaits: flight.timeline.live_waits,
+              liveArrival: flight.timeline.live_arrival,
               nowIso,
               atAirport: isAtAirport,
               pastSecurity: isPastSecurity,

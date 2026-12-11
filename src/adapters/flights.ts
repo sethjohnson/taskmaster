@@ -3,6 +3,7 @@ import { loadTaskmasterConfig } from '../server/config.ts';
 import {
   computeFlightTimeline,
   computeHeuristicWave,
+  getArrivalTerminalHint,
   getCarrierDisplayName,
   parseFlightTimestamp,
   scoreCongestionFromWave,
@@ -11,6 +12,7 @@ import {
 } from '../shared/flightTimeline.ts';
 import type {
   AirportCheckpointWait,
+  FlightLiveArrival,
   FlightRecord,
   FlightTransportMode,
   FlightView,
@@ -255,16 +257,90 @@ export async function fetchDepartureWave(
   return computeHeuristicWave(iata, departureAt);
 }
 
+const LIVE_ARRIVAL_CACHE_TTL_MS = 10 * 60_000;
+const liveArrivalCache = new Map<string, { fetchedAtMs: number; arrival: FlightLiveArrival }>();
+
+export async function fetchLiveFlightArrival(
+  flight: Pick<FlightRecord, 'flight_number' | 'carrier_code' | 'dest_iata' | 'departure_at' | 'arrival_at'>,
+  deps?: FlightDataDeps,
+): Promise<FlightLiveArrival | null> {
+  const { aerodataboxKey } = getFlightApiKeys(deps);
+  if (!aerodataboxKey) return null;
+
+  const nowMs = Date.now();
+  const depMs = parseFlightTimestamp(flight.departure_at).ms;
+  const arrMs = flight.arrival_at ? parseFlightTimestamp(flight.arrival_at).ms : depMs + 4 * 3600_000;
+  // Only query live arrival status from T-6h before departure through T+2h after arrival
+  if (nowMs < depMs - 6 * 3600_000 || nowMs > arrMs + 2 * 3600_000) {
+    return null;
+  }
+
+  const flightNum = flight.flight_number.trim().toUpperCase().replace(/\s+/g, '');
+  const datePart = flight.departure_at.slice(0, 10);
+  const cacheKey = `${flightNum}:${datePart}`;
+  if (!deps?.fetchFn) {
+    const cached = liveArrivalCache.get(cacheKey);
+    if (cached && nowMs - cached.fetchedAtMs < LIVE_ARRIVAL_CACHE_TTL_MS) {
+      return cached.arrival;
+    }
+  }
+
+  const fetchFn = deps?.fetchFn ?? globalThis.fetch;
+  try {
+    const url = `https://aerodatabox.p.rapidapi.com/flights/number/${encodeURIComponent(flightNum)}/${encodeURIComponent(datePart)}`;
+    const res = await fetchFn(url, {
+      headers: {
+        'x-rapidapi-key': aerodataboxKey,
+        'x-rapidapi-host': 'aerodatabox.p.rapidapi.com',
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return liveArrivalCache.get(cacheKey)?.arrival ?? null;
+    const list = (await res.json()) as Array<{
+      status?: string;
+      arrival?: {
+        terminal?: string;
+        gate?: string;
+        baggageBelt?: string;
+        revisedTime?: { local?: string };
+        predictedTime?: { local?: string };
+        runwayTime?: { local?: string };
+      };
+    }>;
+    const first = Array.isArray(list) ? list[0] : undefined;
+    if (!first?.arrival) return null;
+
+    const live: FlightLiveArrival = {
+      terminal: first.arrival.terminal ?? null,
+      gate: first.arrival.gate ?? null,
+      baggage_belt: first.arrival.baggageBelt ?? null,
+      revised_arrival_at: first.arrival.revisedTime?.local?.replace(' ', 'T') ?? null,
+      runway_arrival_at: first.arrival.runwayTime?.local?.replace(' ', 'T') ?? null,
+      status: first.status ?? null,
+      concourse_hint: getArrivalTerminalHint(flight.carrier_code, flight.dest_iata),
+      fetched_at: new Date(nowMs).toISOString(),
+    };
+    if (!deps?.fetchFn) {
+      liveArrivalCache.set(cacheKey, { fetchedAtMs: nowMs, arrival: live });
+    }
+    return live;
+  } catch {
+    return liveArrivalCache.get(cacheKey)?.arrival ?? null;
+  }
+}
+
 export async function buildFlightView(
   store: TaskStore,
   flight: FlightRecord,
   deps?: FlightDataDeps,
 ): Promise<FlightView> {
-  const [wave, liveWaits] = await Promise.all([
+  const [wave, liveWaits, liveArrival] = await Promise.all([
     fetchDepartureWave(store, flight.origin_iata, flight.departure_at, deps),
     fetchLiveAirportWaits(flight.origin_iata, deps),
+    fetchLiveFlightArrival(flight, deps),
   ]);
-  const timeline = computeFlightTimeline(flight, { wave, liveWaits });
+  const timeline = computeFlightTimeline(flight, { wave, liveWaits, liveArrival });
   return { ...flight, timeline };
 }
 

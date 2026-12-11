@@ -374,3 +374,43 @@ test('recommendAirportSpots applies meal window and free-time rules for SEA dini
     false,
   );
 });
+
+test('computeFlightTimeline formats live arrival terminal, gate, baggage belt, and early ETA delta', () => {
+  const tl = computeFlightTimeline(
+    {
+      carrier_code: 'DL',
+      origin_iata: 'SEA',
+      dest_iata: 'MSP',
+      route_type: 'domestic',
+      departure_at: '2026-12-10T13:45:00-08:00',
+      arrival_at: '2026-12-10T19:11:00-06:00',
+      terminal: 'Main',
+      gate: null,
+      bag_drop_area: null,
+      boarding_zone: null,
+      seat: '33F',
+      cabin: 'Main',
+      has_checked_bag: false,
+      fast_track: {},
+      pace: 'balanced',
+      lounge_minutes: 0,
+      transit_minutes: 30,
+    },
+    {
+      nowIso: '2026-12-10T14:05:00-08:00',
+      liveArrival: {
+        terminal: '1',
+        gate: 'F12',
+        baggage_belt: '4',
+        revised_arrival_at: '2026-12-10T18:57:00-06:00',
+        runway_arrival_at: '2026-12-10T18:51:00-06:00',
+        status: 'EnRoute',
+        concourse_hint: 'Terminal 1 · Concourses C/D/F/G',
+        fetched_at: '2026-12-10T22:05:00Z',
+      },
+    },
+  );
+  const arr = tl.milestones.find((m) => m.key === 'arrival');
+  assert.equal(arr?.time, '18:57');
+  assert.match(arr?.detail ?? '', /Terminal 1 · Gate F12 · Bag Belt 4 · 14m early \(sched 19:11\)/);
+});

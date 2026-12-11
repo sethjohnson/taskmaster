@@ -625,6 +625,17 @@ export interface FlightNextAction {
   minutes_until: number | null;
 }
 
+export interface FlightLiveArrival {
+  terminal: string | null;
+  gate: string | null;
+  baggage_belt: string | null;
+  revised_arrival_at: string | null;
+  runway_arrival_at: string | null;
+  status: string | null;
+  concourse_hint: string | null;
+  fetched_at: string;
+}
+
 export interface FlightTimelineComputed {
   milestones: FlightTimelineMilestone[];
   next_action: FlightNextAction | null;
@@ -634,6 +645,7 @@ export interface FlightTimelineComputed {
   group_boarding_offset_min: number;
   group_boarding_in_minutes: number | null;
   gate_close_in_minutes: number | null;
+  live_arrival?: FlightLiveArrival | null;
   recommended_arrival_iso: string;
   leave_home_iso: string;
   bag_drop_limit_iso: string | null;
